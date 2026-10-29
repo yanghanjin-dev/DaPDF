@@ -23,7 +23,7 @@ Windows x64, MinGW-w64 GCC, PowerShell이 필요합니다.
 
 ```powershell
 .\setup.ps1
-.\build.ps1
+.\build.ps1          # 테스트까지: .\build.ps1 -Test
 .\dist\DaPDF.exe
 ```
 
