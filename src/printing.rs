@@ -13,7 +13,7 @@ extern "system" {
 pub(super) unsafe fn print_document(state: &AppState, hdc: *mut c_void, first: i32, last: i32, output: Option<&str>) -> Result<(),String> {
     if first < 0 || last < first || last >= state.page_count { return Err("인쇄 페이지 범위를 확인하세요".into()); }
     let bytes = annotations::serialize_document(state.doc,None)?;
-    let copy = annotations::PdfDocument::from_bytes(&bytes)?;
+    let copy = annotations::PdfDocument::from_bytes(&bytes,state.doc_password.as_deref())?;
     state.write_edits(copy.0)?;
     let name = to_wstring(&state.file_name);
     let target = output.map(to_wstring);

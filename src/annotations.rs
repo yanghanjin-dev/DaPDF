@@ -44,12 +44,34 @@ extern "C" {
     fn FPDFAnnot_SetFlags(annot: *mut c_void, flags: c_int) -> c_int;
 }
 
+pub(super) const FPDF_ERR_FORMAT: c_ulong = 3;
+pub(super) const FPDF_ERR_PASSWORD: c_ulong = 4;
+pub(super) const FPDF_ERR_SECURITY: c_ulong = 5;
+const PDF_ERR_TOO_LARGE: c_ulong = c_ulong::MAX;
+
+pub(super) fn load_error_message(code: c_ulong) -> String {
+    match code {
+        FPDF_ERR_FORMAT => "PDF 형식이 올바르지 않거나 손상된 파일입니다".into(),
+        FPDF_ERR_PASSWORD => "비밀번호가 필요하거나 올바르지 않습니다".into(),
+        FPDF_ERR_SECURITY => "지원하지 않는 보안 방식으로 암호화된 PDF입니다".into(),
+        PDF_ERR_TOO_LARGE => "PDF가 너무 큽니다".into(),
+        other => format!("PDFium 로드 에러 (코드: {})", other),
+    }
+}
+
 pub(super) struct PdfDocument(pub *mut c_void);
 impl PdfDocument {
-    pub unsafe fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        let size = c_int::try_from(bytes.len()).map_err(|_| "PDF가 너무 큽니다")?;
-        let doc = FPDF_LoadMemDocument(bytes.as_ptr() as *const c_void, size, null());
-        if doc.is_null() { Err("PDF 사본 생성 실패".into()) } else { Ok(Self(doc)) }
+    /// Loads a PDF from memory. On failure returns PDFium's error code
+    /// (`FPDF_ERR_PASSWORD` when a password is required or wrong).
+    pub unsafe fn load(bytes: &[u8], password: Option<&CStr>) -> Result<Self, c_ulong> {
+        let Ok(size) = c_int::try_from(bytes.len()) else { return Err(PDF_ERR_TOO_LARGE) };
+        let doc = FPDF_LoadMemDocument(bytes.as_ptr() as *const c_void, size, password.map_or(null(), CStr::as_ptr));
+        if doc.is_null() { Err(FPDF_GetLastError()) } else { Ok(Self(doc)) }
+    }
+    /// Reloads bytes produced from an already opened document. Encrypted
+    /// documents stay encrypted when serialized, so the same password is needed.
+    pub unsafe fn from_bytes(bytes: &[u8], password: Option<&CStr>) -> Result<Self, String> {
+        Self::load(bytes, password).map_err(|code| format!("PDF 사본 생성 실패 ({})", load_error_message(code)))
     }
 }
 impl Drop for PdfDocument {

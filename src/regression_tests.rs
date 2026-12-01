@@ -216,7 +216,7 @@ fn pdf_open_render_search_edit_save_roundtrip() {
         state.save_pdf_to_path(annotation_path.to_str().unwrap(), None).unwrap();
         let bytes = fs::read(&annotation_path).unwrap();
         unsafe {
-            let native = annotations::PdfDocument::from_bytes(&bytes).unwrap();
+            let native = annotations::PdfDocument::from_bytes(&bytes,None).unwrap();
             assert_eq!(annotations::annotation_count(native.0, 0), 5);
             let page = FPDF_LoadPage(native.0, 0);
             let bitmap = FPDFBitmap_Create(612,792,1);
@@ -235,7 +235,7 @@ fn pdf_open_render_search_edit_save_roundtrip() {
     reopened.overlays.remove(0);
     reopened.save_pdf_to_path(annotation_path.to_str().unwrap(),None).unwrap();
     let bytes = fs::read(&annotation_path).unwrap();
-    let native = unsafe { annotations::PdfDocument::from_bytes(&bytes).unwrap() };
+    let native = unsafe { annotations::PdfDocument::from_bytes(&bytes,None).unwrap() };
     assert_eq!(unsafe { annotations::annotation_count(native.0,0) },4);
     assert!(!reopened.is_dirty());
     assert!(reopened.record_edit());
@@ -269,7 +269,7 @@ fn pdf_open_render_search_edit_save_roundtrip() {
     reopened.undo_redo(false);
     assert!(reopened.overlays.iter().all(|o|o.page_index==0));
     let bytes=unsafe {annotations::serialize_document(reopened.doc,None).unwrap()};
-    let source=unsafe {annotations::PdfDocument::from_bytes(&bytes).unwrap()};
+    let source=unsafe {annotations::PdfDocument::from_bytes(&bytes,None).unwrap()};
     unsafe {annotations::write_overlays(source.0,&reopened.overlays).unwrap();}
     let selection=unsafe {pages::import_selection(source.0,&[0,2]).unwrap()};
     assert_eq!(unsafe {FPDF_GetPageCount(selection.0)},2);
@@ -299,8 +299,41 @@ fn pdf_open_render_search_edit_save_roundtrip() {
         }
         for _ in 0..100 { if printed.exists() { break; } std::thread::sleep(std::time::Duration::from_millis(100)); }
         let bytes=fs::read(printed).unwrap();
-        let printed=unsafe {annotations::PdfDocument::from_bytes(&bytes).unwrap()};
+        let printed=unsafe {annotations::PdfDocument::from_bytes(&bytes,None).unwrap()};
         assert_eq!(unsafe {FPDF_GetPageCount(printed.0)},1);
+    }
+
+    // Encrypted documents: opening needs the password, and every internal
+    // reload (undo, save) must reuse it because PDFium keeps the encryption.
+    {
+        let encrypted_path = concat!(env!("CARGO_MANIFEST_DIR"), "/test-암호.pdf");
+        let mut locked = AppState::new();
+        let err = locked.load_file(encrypted_path).unwrap_err();
+        assert!(err.contains("비밀번호"), "{}", err);
+        assert!(locked.doc.is_null());
+        let bytes = fs::read(encrypted_path).unwrap();
+        let wrong = CString::new("wrong").unwrap();
+        assert_eq!(unsafe { annotations::PdfDocument::load(&bytes, Some(&wrong)) }.err(), Some(annotations::FPDF_ERR_PASSWORD));
+        let password = CString::new("dapdf-1234").unwrap();
+        let doc = unsafe { annotations::PdfDocument::load(&bytes, Some(&password)) }.unwrap();
+        locked.install_document(encrypted_path, bytes, doc, Some(password.clone())).unwrap();
+        assert_eq!(locked.page_count, 2);
+        assert!(locked.extract_page_text_at(0).unwrap().contains("DaPDF Rendering Test"));
+        assert!(!locked.is_dirty());
+        assert!(locked.record_edit());
+        locked.overlays.push(UserOverlay { page_index: 0, kind: OverlayKind::Highlight, x1: 0.2, y1: 0.2, x2: 0.5, y2: 0.25,
+            points: vec![], label: String::new(), checked: false });
+        assert!(locked.is_dirty());
+        locked.undo_redo(false);
+        assert!(locked.overlays.is_empty());
+        locked.undo_redo(true);
+        assert_eq!(locked.overlays.len(), 1);
+        let saved = output.join("암호-저장.pdf");
+        locked.save_pdf_to_path(saved.to_str().unwrap(), None).unwrap();
+        let saved_bytes = fs::read(&saved).unwrap();
+        assert_eq!(unsafe { annotations::PdfDocument::load(&saved_bytes, None) }.err(), Some(annotations::FPDF_ERR_PASSWORD));
+        let native = unsafe { annotations::PdfDocument::load(&saved_bytes, Some(&password)) }.unwrap();
+        assert_eq!(unsafe { annotations::annotation_count(native.0, 0) }, 1);
     }
 }
 
@@ -374,7 +407,7 @@ fn saved_edits_roundtrip(output: &Path) {
 
     // Other readers see the edits as ordinary page content.
     let bytes = fs::read(&path).unwrap();
-    let saved = unsafe { annotations::PdfDocument::from_bytes(&bytes).unwrap() };
+    let saved = unsafe { annotations::PdfDocument::from_bytes(&bytes,None).unwrap() };
     for page in 0..2 { let text = page_text(saved.0, page); assert!(text.contains("CONFIDENTIAL") && text.contains("기밀"), "watermark on page {}", page + 1); }
     assert!(page_text(saved.0, 0).contains("홍길동"));
     assert!(page_text(saved.0, 0).contains("승인"));
@@ -406,7 +439,7 @@ fn saved_edits_roundtrip(output: &Path) {
 
     // Saving again does not stack another copy of anything.
     reopened.save_pdf_to_path(path.to_str().unwrap(), None).unwrap();
-    let again = unsafe { annotations::PdfDocument::from_bytes(&fs::read(&path).unwrap()).unwrap() };
+    let again = unsafe { annotations::PdfDocument::from_bytes(&fs::read(&path).unwrap(),None).unwrap() };
     assert_eq!([unsafe { content::object_count(again.0, 0) }, unsafe { content::object_count(again.0, 1) }], objects);
     assert_eq!(page_text(again.0, 0).matches("CONFIDENTIAL").count(), page_text(saved.0, 0).matches("CONFIDENTIAL").count());
 
@@ -414,7 +447,7 @@ fn saved_edits_roundtrip(output: &Path) {
     reopened.watermark_text = None;
     reopened.page_bg_tint = None;
     reopened.save_pdf_to_path(path.to_str().unwrap(), None).unwrap();
-    let cleared = unsafe { annotations::PdfDocument::from_bytes(&fs::read(&path).unwrap()).unwrap() };
+    let cleared = unsafe { annotations::PdfDocument::from_bytes(&fs::read(&path).unwrap(),None).unwrap() };
     assert!(!page_text(cleared.0, 0).contains("CONFIDENTIAL"));
     assert_eq!(render_pixel(cleared.0, 1, 3, 3), [255, 255, 255, 255]);
 }
@@ -436,7 +469,7 @@ fn flatten_is_not_repeated(output: &Path) {
     // Saving after flattening keeps one copy, and it is no longer editable.
     let path = output.join("flattened.pdf");
     state.save_pdf_to_path(path.to_str().unwrap(), None).unwrap();
-    let saved = unsafe { annotations::PdfDocument::from_bytes(&fs::read(&path).unwrap()).unwrap() };
+    let saved = unsafe { annotations::PdfDocument::from_bytes(&fs::read(&path).unwrap(),None).unwrap() };
     assert_eq!(unsafe { content::object_count(saved.0, 0) }, after_first);
     assert_eq!(page_text(saved.0, 0).matches("홍길동").count(), 1);
     let mut reopened = AppState::new();
