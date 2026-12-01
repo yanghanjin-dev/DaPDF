@@ -14,6 +14,7 @@ use std::ptr::{copy_nonoverlapping, null, null_mut};
 #[cfg(test)]
 mod regression_tests;
 mod annotations;
+mod content;
 mod printing;
 mod history;
 mod pages;
@@ -23,7 +24,7 @@ mod watermark_dialog;
 
 use windows_sys::Win32::{
     Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
-    Graphics::Gdi::{
+    Graphics::Gdi::{CreateFontW, 
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen,
         CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetDIBits,
         GetMonitorInfoW, GetStockObject, GetTextExtentPoint32W, InvalidateRect, LineTo, MonitorFromWindow, MoveToEx,
@@ -1206,7 +1207,7 @@ impl AppState {
             // mutate the editable in-memory document on an I/O failure.
             let document_bytes = annotations::serialize_document(self.doc, None)?;
             let copy = annotations::PdfDocument::from_bytes(&document_bytes)?;
-            annotations::write_overlays(copy.0, &self.overlays)?;
+            self.write_edits(copy.0)?;
             let mut ctx = FileWriteContext {
                 fw: FPDF_FILEWRITE { version: 1, WriteBlock: Some(write_block_cb) },
                 buf: Vec::new(),
@@ -1274,6 +1275,9 @@ impl AppState {
         self.show_sidebar = true;
         self.sidebar_tab = SidebarTab::Thumbnails;
         self.overlays = unsafe { annotations::take_managed_overlays(self.doc) };
+        self.watermark_text = None;
+        self.page_bg_tint = None;
+        unsafe { self.restore_edits(true) };
         self.history = history::EditHistory::default();
         self.mark_saved()?;
         Ok(())
@@ -1359,6 +1363,7 @@ impl AppState {
             if ok != 0 {
                 for overlay in &mut self.overlays { if overlay.page_index>=insert_idx { overlay.page_index+=added; } }
                 self.overlays.extend(annotations::take_managed_overlays(self.doc));
+                self.restore_edits(false);
                 self.page_count = FPDF_GetPageCount(self.doc);
                 self.clear_thumbnail_cache();
                 self.status_msg = Some(format!("PDF 병합/삽입 완료! (총 {}페이지)", self.page_count));
@@ -1422,82 +1427,43 @@ impl AppState {
         if self.doc.is_null() || self.page_count <= 0 {
             return;
         }
-        unsafe {
-            let page = FPDF_LoadPage(self.doc, self.current_page);
-            if !page.is_null() {
-                let w = FPDF_GetPageWidth(page) as f32;
-                let h = FPDF_GetPageHeight(page) as f32;
-                for ov in self.overlays.iter().filter(|o| o.page_index == self.current_page && o.kind == OverlayKind::Redaction) {
-                    let rx = (ov.x1.min(ov.x2) as f32) * w;
-                    let ry = (1.0 - ov.y1.max(ov.y2) as f32) * h;
-                    let rw = ((ov.x2 - ov.x1).abs() as f32) * w;
-                    let rh = ((ov.y2 - ov.y1).abs() as f32) * h;
-                    let rect_obj = FPDFPageObj_CreateNewRect(rx, ry, rw.max(2.0), rh.max(2.0));
-                    if !rect_obj.is_null() {
-                        FPDFPageObj_SetFillColor(rect_obj, 0, 0, 0, 255);
-                        FPDFPath_SetDrawMode(rect_obj, 1, 0);
-                        FPDFPage_InsertObject(page, rect_obj);
-                    }
-                }
-                for ov in self.overlays.iter().filter(|o| o.page_index == self.current_page) {
-                    if matches!(ov.kind, OverlayKind::FormText | OverlayKind::FormDropdown) && !ov.label.is_empty() {
-                        let tx = (ov.x1.min(ov.x2) as f64) * (w as f64) + 4.0;
-                        let ty = (1.0 - ov.y1.max(ov.y2) as f64) * (h as f64) + 6.0;
-                        Self::insert_pdf_text_object(self.doc, page, &ov.label, tx, ty, 11.0);
-                    }
-                }
-                let dll_name = to_wstring("pdfium.dll");
-                let hmod = GetModuleHandleW(dll_name.as_ptr());
-                if !hmod.is_null() {
-                    type NewImgObjFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
-                    type SetBmpFn = unsafe extern "C" fn(*mut *mut c_void, c_int, *mut c_void, *mut c_void) -> c_int;
-                    let s_new = CString::new("FPDFPageObj_NewImageObj").unwrap();
-                    let s_set = CString::new("FPDFImageObj_SetBitmap").unwrap();
-                    if let (Some(f_new), Some(f_set)) = (
-                        GetProcAddress(hmod, s_new.as_ptr() as *const u8),
-                        GetProcAddress(hmod, s_set.as_ptr() as *const u8),
-                    ) {
-                        let new_img_obj: NewImgObjFn = std::mem::transmute(f_new);
-                        let set_bmp: SetBmpFn = std::mem::transmute(f_set);
-                        for ov in self.overlays.iter().filter(|o| o.page_index == self.current_page) {
-                            if let OverlayKind::SignatureImage(sig_idx) = ov.kind {
-                                if let Some(sig) = self.signatures.get(sig_idx) {
-                                    let fpdf_bmp = FPDFBitmap_Create(sig.width, sig.height, 1);
-                                    if !fpdf_bmp.is_null() {
-                                        let dst_buf = FPDFBitmap_GetBuffer(fpdf_bmp);
-                                        let stride = FPDFBitmap_GetStride(fpdf_bmp) as usize;
-                                        let row_bytes = (sig.width * 4) as usize;
-                                        for y in 0..(sig.height as usize) {
-                                            let src_ptr = sig.raw_bgra.as_ptr().add(y * row_bytes);
-                                            let dst_ptr = dst_buf.add(y * stride);
-                                            copy_nonoverlapping(src_ptr, dst_ptr, row_bytes);
-                                        }
-                                        let img_obj = new_img_obj(self.doc);
-                                        if !img_obj.is_null() {
-                                            let mut p_page = page;
-                                            set_bmp(&mut p_page, 1, img_obj, fpdf_bmp);
-                                            let rx = (ov.x1.min(ov.x2) as f64) * (w as f64);
-                                            let rw = ((ov.x2 - ov.x1).abs() as f64 * (w as f64)).max(24.0);
-                                            let rh = ((ov.y2 - ov.y1).abs() as f64 * (h as f64)).max(18.0);
-                                            let ry = (1.0 - ov.y1.max(ov.y2) as f64) * (h as f64);
-                                            FPDFPageObj_Transform(img_obj, rw, 0.0, 0.0, rh, rx, ry);
-                                            FPDFPage_InsertObject(page, img_obj);
-                                        }
-                                        FPDFBitmap_Destroy(fpdf_bmp);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                FPDFPage_GenerateContent(page);
-                FPDFPage_Flatten(page, 0);
-                FPDF_ClosePage(page);
+        match unsafe { self.flatten_page(self.current_page) } {
+            Ok(count) => {
                 self.thumb_cache.remove(&self.current_page);
-                self.status_msg = Some("현재 페이지 주석/양식/서명 평면화(Flatten) 완료".to_string());
-                self.refresh_view(hwnd, true);
+                self.status_msg = Some(format!("현재 페이지 평면화 완료 ({}개 항목을 PDF 내용으로 병합)", count));
             }
+            Err(err) => self.status_msg = Some(format!("평면화 실패: {}", err)),
         }
+        self.refresh_view(hwnd, true);
+    }
+
+    /// Merges every editable item on `page_index` into the page itself and
+    /// removes it from the overlay list, so repeating the command or saving
+    /// afterwards cannot add the same objects again.
+    unsafe fn flatten_page(&mut self, page_index: i32) -> Result<usize, String> {
+        let on_page: Vec<UserOverlay> = self.overlays.iter().filter(|o| o.page_index == page_index).cloned().collect();
+        // Work on a copy so a failure leaves the open document untouched.
+        let bytes = annotations::serialize_document(self.doc, None)?;
+        let copy = annotations::PdfDocument::from_bytes(&bytes)?;
+        annotations::write_overlays(copy.0, &on_page)?;
+        content::write(copy.0, &content::Decorations { overlays: &on_page, signatures: &self.signatures,
+            watermark: None, tint: None }, false, Some(page_index))?;
+        let page = FPDF_LoadPage(copy.0, page_index);
+        if page.is_null() { return Err("페이지를 열 수 없습니다".into()); }
+        FPDFPage_Flatten(page, 0);
+        FPDF_ClosePage(page);
+        let flattened = annotations::serialize_document(copy.0, None)?;
+        let loaded = annotations::PdfDocument::from_bytes(&flattened)?;
+        FPDF_CloseDocument(self.doc);
+        self.doc = loaded.0;
+        std::mem::forget(loaded);
+        drop(copy);
+        self.pdf_bytes = flattened;
+        self.history.native_cache = None;
+        self.overlays.retain(|o| o.page_index != page_index);
+        self.selected_overlay_idx = None;
+        self.input_mode = InputMode::Normal;
+        Ok(on_page.len())
     }
 
     fn compare_with_other_pdf(&mut self, hwnd: HWND) {
@@ -2963,10 +2929,27 @@ unsafe fn draw_page_overlays_and_guides(hdc: *mut c_void, page_x: i32, page_y: i
     let ph = state.bmp_height;
 
     if let Some(ref wm) = state.watermark_text {
-        SetTextColor(hdc, 0x009090D0);
-        let w_wm: Vec<u16> = format!("=== [ {} ] ===", wm).encode_utf16().collect();
-        for step in [-ph / 4, 0, ph / 4] {
-            TextOutW(hdc, page_x + pw / 2 - 70, page_y + ph / 2 + step, w_wm.as_ptr(), w_wm.len() as i32);
+        // Mirrors the size and placement that saving writes into the PDF.
+        let rect = state.p1_rect_in_bmp;
+        let (rw, rh) = ((rect.right - rect.left).max(1), (rect.bottom - rect.top).max(1));
+        let (w_pt, h_pt) = (state.cur_page_w_pt.max(1.0), state.cur_page_h_pt.max(1.0));
+        let scale = rh as f64 / h_pt;
+        let size_px = ((w_pt.min(h_pt) / 16.0).clamp(18.0, 48.0) * scale).round().max(8.0) as i32;
+        let face = to_wstring("Malgun Gothic");
+        let wm_font = CreateFontW(-size_px, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr());
+        let prev_font = if wm_font.is_null() { null_mut() } else { SelectObject(hdc, wm_font as _) };
+        SetTextColor(hdc, 0x00B8B8E4);
+        let w_wm: Vec<u16> = wm.encode_utf16().collect();
+        let mut size: SIZE = zeroed();
+        GetTextExtentPoint32W(hdc, w_wm.as_ptr(), w_wm.len() as i32, &mut size);
+        for step in [-0.25, 0.0, 0.25] {
+            let x = page_x + rect.left + (rw - size.cx) / 2;
+            let y = page_y + rect.top + (rh as f64 * (0.5 + step)) as i32;
+            TextOutW(hdc, x, y, w_wm.as_ptr(), w_wm.len() as i32);
+        }
+        if !wm_font.is_null() {
+            SelectObject(hdc, prev_font);
+            DeleteObject(wm_font as _);
         }
     }
 
