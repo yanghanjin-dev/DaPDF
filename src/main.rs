@@ -14,15 +14,20 @@ use std::ptr::{copy_nonoverlapping, null, null_mut};
 #[cfg(test)]
 mod regression_tests;
 mod annotations;
+mod bake;
+mod highlight;
+mod pencil;
 mod printing;
 mod history;
 mod pages;
 mod conversion;
 mod ime;
 mod watermark_dialog;
+mod watermark;
 
 use windows_sys::Win32::{
     Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
+    Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE},
     Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen,
         CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetDIBits,
@@ -37,6 +42,7 @@ use windows_sys::Win32::{
         },
         LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryA},
         Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+        Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
     },
     UI::{
         Controls::Dialogs::{
@@ -53,7 +59,7 @@ use windows_sys::Win32::{
         Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, HDROP},
         WindowsAndMessaging::{
             AppendMenuW, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-            DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
+            DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
             GetWindowPlacement, LoadCursorW, LoadIconW, MessageBoxW, PostQuitMessage, RegisterClassW,
             SetCursor, SetMenu, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
             SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
@@ -62,15 +68,65 @@ use windows_sys::Win32::{
             SWP_NOOWNERZORDER, SWP_NOZORDER, SW_SHOWNORMAL, SW_SHOW, TPM_NONOTIFY, TPM_RETURNCMD,
             WINDOWPLACEMENT, WM_CHAR, WM_COMMAND, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND,
             WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-            WM_RBUTTONDOWN, WM_SETCURSOR, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+            SM_CYSCREEN, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED,
+            WNDCLASSW, WS_OVERLAPPEDWINDOW,
         },
     },
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppTheme {
+    Light,
+    Dark,
+}
+
+impl AppTheme {
+    fn from_windows() -> Self {
+        let key = to_wstring(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        let name = to_wstring("AppsUseLightTheme");
+        let mut value = 1u32;
+        let mut size = size_of::<u32>() as u32;
+        let result = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_DWORD,
+                null_mut(),
+                (&mut value as *mut u32).cast(),
+                &mut size,
+            )
+        };
+
+        if result == 0 && value == 0 {
+            Self::Dark
+        } else {
+            Self::Light
+        }
+    }
+
+    fn color(self, light: u32, dark: u32) -> u32 {
+        match self {
+            Self::Light => light,
+            Self::Dark => dark,
+        }
+    }
+
+    fn canvas(self) -> u32 {
+        // Keep this grayscale for the BGRA page buffer as well as GDI painting.
+        self.color(0x00E4E4E4, 0x00323232)
+    }
+}
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CF_BITMAP: u32 = 2;
 const CF_UNICODETEXT: u32 = 13;
 const SIDEBAR_WIDTH: i32 = 280;
+const A4_HEIGHT_PT: f64 = 297.0 * 72.0 / 25.4;
+const PAGE_VERTICAL_MARGIN: i32 = 12;
+const SIDEBAR_RAIL_WIDTH: i32 = 56;
+const SIDEBAR_RAIL_ROW_HEIGHT: i32 = 48;
+const SIDEBAR_RAIL_ICON_SIZE: i32 = 16;
 const SIDEBAR_TAB_HEIGHT: i32 = 34;
 const BOOKMARK_ROW_HEIGHT: i32 = 26;
 const THUMB_ITEM_HEIGHT: i32 = 216;
@@ -123,6 +179,8 @@ const IDM_ANNOT_MEASURE_AREA: u16 = 3013;
 const IDM_ANNOT_TOGGLE_SHOW: u16 = 3014;
 const IDM_ANNOT_CLEAR_ALL: u16 = 3015;
 const IDM_ANNOT_TEXT_SELECT: u16 = 3016;
+const IDM_ANNOT_HIGHLIGHT_OPTIONS: u16 = 3017;
+const IDM_ANNOT_PENCIL_OPTIONS: u16 = 3018;
 
 const IDM_CONV_TO_BMP: u16 = 4001;
 const IDM_CONV_TO_TXT: u16 = 4002;
@@ -135,7 +193,7 @@ const IDM_CONV_TO_DOCX: u16 = 4007;
 const IDM_VIEW_ZOOM_IN: u16 = 5001;
 const IDM_VIEW_ZOOM_OUT: u16 = 5002;
 const IDM_VIEW_ACTUAL_SIZE: u16 = 5003;
-const IDM_VIEW_FIT_PAGE: u16 = 5004;
+const IDM_VIEW_FIT_HEIGHT: u16 = 5004;
 const IDM_VIEW_FIT_WIDTH: u16 = 5005;
 const IDM_VIEW_SINGLE: u16 = 5006;
 const IDM_VIEW_SPREAD: u16 = 5007;
@@ -148,6 +206,7 @@ const IDM_VIEW_BOOKMARKS: u16 = 5013;
 const IDM_VIEW_AUTO_BOOKMARK: u16 = 5014;
 const IDM_VIEW_FULLSCREEN: u16 = 5015;
 const IDM_VIEW_THUMBNAILS: u16 = 5016;
+const IDM_VIEW_ANNOTATIONS: u16 = 5017;
 
 const IDM_ORG_INSERT_BLANK: u16 = 6001;
 const IDM_ORG_INSERT_PDF: u16 = 6002;
@@ -579,11 +638,26 @@ struct TextSelection {
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
+enum FitMode {
+    None,
+    Width,
+    Height,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
 enum SidebarTab {
     Bookmarks,
     Thumbnails,
     Search,
+    Annotations,
 }
+
+const SIDEBAR_TABS: [(SidebarTab, u16, &str); 4] = [
+    (SidebarTab::Thumbnails, THUMBNAILS_ICON, "페이지"),
+    (SidebarTab::Search, SEARCH_ICON, "검색"),
+    (SidebarTab::Bookmarks, 0xE8A4, "책갈피"),
+    (SidebarTab::Annotations, 0xE90A, "주석"),
+];
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum InputMode {
@@ -627,6 +701,7 @@ enum ActiveTool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OverlayKind {
     Highlight,
+    FreehandHighlight,
     AreaHighlight,
     Underline,
     Strikeout,
@@ -655,34 +730,73 @@ struct UserOverlay {
     points: Vec<(f64, f64)>,
     label: String,
     checked: bool,
+    highlight_color: u32,
+    pencil_style: pencil::Style,
 }
 
 struct ToolbarButton {
     id: u16,
     label: &'static str,
     width: i32,
+    icon: u16,
 }
 
+const ICON_SIZE: i32 = 16;
+const THUMBNAILS_ICON: u16 = 0xE7C3;
+const SEARCH_ICON: u16 = 0xE721;
+const CLOSE_ICON: u16 = 0xE711;
+
 const TOOLBAR_BUTTONS: &[ToolbarButton] = &[
-    ToolbarButton { id: IDM_FILE_OPEN, label: "📂 열기", width: 60 },
-    ToolbarButton { id: IDM_FILE_SAVE, label: "💾 저장", width: 60 },
-    ToolbarButton { id: IDM_VIEW_ZOOM_OUT, label: "🔍-", width: 40 },
-    ToolbarButton { id: IDM_VIEW_ZOOM_IN, label: "🔍+", width: 40 },
-    ToolbarButton { id: IDM_VIEW_FIT_WIDTH, label: "↔ 폭맞춤", width: 68 },
-    ToolbarButton { id: IDM_VIEW_SPREAD, label: "📖 2p양면", width: 70 },
-    ToolbarButton { id: IDM_THEME_DARK_DOC, label: "🌙 다크", width: 60 },
-    ToolbarButton { id: IDM_VIEW_THUMBNAILS, label: "🖼 썸네일", width: 70 },
-    ToolbarButton { id: IDM_ANNOT_NONE, label: "✋ 이동", width: 60 },
-    ToolbarButton { id: IDM_ANNOT_TEXT_SELECT, label: "🔤 선택", width: 60 },
-    ToolbarButton { id: IDM_ANNOT_HIGHLIGHT, label: "🖍 강조", width: 60 },
-    ToolbarButton { id: IDM_ANNOT_PENCIL, label: "✏ 연필", width: 60 },
-    ToolbarButton { id: IDM_SEC_REDACT_TOOL, label: "⬛ 교정", width: 60 },
-    ToolbarButton { id: IDM_SIGN_UPLOAD_IMAGE, label: "✒ 서명", width: 60 },
-    ToolbarButton { id: IDM_EDIT_ADD_TEXT, label: "➕ 텍스트", width: 70 },
-    ToolbarButton { id: IDM_TOOL_SEARCH, label: "🔎 검색", width: 60 },
-    ToolbarButton { id: IDM_TB_PREV_PAGE, label: "◀", width: 32 },
-    ToolbarButton { id: IDM_TB_NEXT_PAGE, label: "▶", width: 32 },
+    ToolbarButton { id: IDM_FILE_OPEN, label: "열기", width: 60, icon: 0xE8E5 },
+    ToolbarButton { id: IDM_FILE_SAVE, label: "저장", width: 60, icon: 0xE74E },
+    ToolbarButton { id: IDM_VIEW_ZOOM_OUT, label: "", width: 40, icon: 0xE71F },
+    ToolbarButton { id: IDM_VIEW_ZOOM_IN, label: "", width: 40, icon: 0xE71E },
+    ToolbarButton { id: IDM_VIEW_FIT_WIDTH, label: "가로맞춤", width: 84, icon: 0xE745 },
+    ToolbarButton { id: IDM_VIEW_FIT_HEIGHT, label: "세로맞춤", width: 84, icon: 0xE746 },
+    ToolbarButton { id: IDM_VIEW_SPREAD, label: "2p양면", width: 70, icon: 0xE89A },
+    ToolbarButton { id: IDM_THEME_DARK_DOC, label: "다크", width: 60, icon: 0xE708 },
+    ToolbarButton { id: IDM_VIEW_THUMBNAILS, label: "페이지", width: 70, icon: THUMBNAILS_ICON },
+    ToolbarButton { id: IDM_ANNOT_TEXT_SELECT, label: "선택", width: 60, icon: 0xE762 },
+    ToolbarButton { id: IDM_ANNOT_NONE, label: "이동", width: 60, icon: 0xE7C2 },
+    ToolbarButton { id: IDM_ANNOT_HIGHLIGHT, label: "강조", width: 60, icon: 0xE7E6 },
+    ToolbarButton { id: IDM_ANNOT_HIGHLIGHT_OPTIONS, label: "", width: 28, icon: 0xE70D },
+    ToolbarButton { id: IDM_ANNOT_PENCIL, label: "연필", width: 60, icon: 0xE76D },
+    ToolbarButton { id: IDM_ANNOT_PENCIL_OPTIONS, label: "", width: 28, icon: 0xE70D },
+    ToolbarButton { id: IDM_SEC_REDACT_TOOL, label: "교정", width: 60, icon: 0xE71A },
+    ToolbarButton { id: IDM_SIGN_UPLOAD_IMAGE, label: "서명", width: 60, icon: 0xE70F },
+    ToolbarButton { id: IDM_EDIT_ADD_TEXT, label: "텍스트", width: 70, icon: 0xE8D2 },
+    ToolbarButton { id: IDM_TOOL_SEARCH, label: "검색", width: 60, icon: SEARCH_ICON },
+    ToolbarButton { id: IDM_TB_PREV_PAGE, label: "", width: 32, icon: 0xE76B },
+    ToolbarButton { id: IDM_TB_NEXT_PAGE, label: "", width: 32, icon: 0xE76C },
 ];
+
+fn toolbar_scale(value: i32, dpi: u32) -> i32 {
+    ((i64::from(value) * i64::from(dpi.max(96)) + 48) / 96) as i32
+}
+
+fn toolbar_icon_gap(label: &str, dpi: u32) -> i32 {
+    if label.is_empty() { 0 } else { toolbar_scale(4, dpi) }
+}
+
+unsafe fn create_icon_font(pixel_size: i32) -> windows_sys::Win32::Graphics::Gdi::HFONT {
+    use windows_sys::Win32::Graphics::Gdi::{CreateFontW, ANTIALIASED_QUALITY, DEFAULT_CHARSET, OUT_TT_PRECIS};
+    let face = to_wstring("Segoe MDL2 Assets");
+    CreateFontW(
+        -pixel_size, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32,
+        OUT_TT_PRECIS as u32, 0, ANTIALIASED_QUALITY as u32, 0, face.as_ptr(),
+    )
+}
+
+unsafe fn draw_ui_icon(hdc: *mut c_void, font: *mut c_void, mut bounds: RECT, glyph: u16, color: u32) {
+    if font.is_null() { return; }
+    let old_font = SelectObject(hdc, font);
+    let old_mode = SetBkMode(hdc, TRANSPARENT as i32);
+    let old_color = SetTextColor(hdc, color);
+    DrawTextW(hdc, &glyph, 1, &mut bounds, 0x01 | 0x04 | 0x20 | 0x800);
+    SetTextColor(hdc, old_color);
+    SetBkMode(hdc, old_mode);
+    SelectObject(hdc, old_font);
+}
 
 struct AppState {
     saved_menu: *mut c_void,
@@ -709,15 +823,17 @@ struct AppState {
     cur_page_h_pt: f64,
     spread_mode: bool,
     cover_mode: bool,
-    fit_width: bool,
+    fit_mode: FitMode,
     pending_align_top: bool,
     pending_align_bottom: bool,
     dark_mode: bool,
-    theme_bg_color: u32,
+    theme: AppTheme,
     is_fullscreen: bool,
     saved_placement: WINDOWPLACEMENT,
     rotation: i32,
     zoom: f64,
+    primary_screen_height: i32,
+    displayed_zoom: f64,
     pan_x: i32,
     pan_y: i32,
     is_dragging: bool,
@@ -727,7 +843,8 @@ struct AppState {
     drag_start_y: i32,
     drag_cur_x: i32,
     drag_cur_y: i32,
-    pencil_trace: Vec<(f64, f64)>,
+    pencil_trace: Option<UserOverlay>,
+    pencil_style: pencil::Style,
 
     pixels: Vec<u8>,
     bmp_width: i32,
@@ -753,20 +870,25 @@ struct AppState {
 
     bookmarks: Vec<BookmarkItem>,
     show_sidebar: bool,
+    window_dpi: u32,
     sidebar_tab: SidebarTab,
     bookmark_scroll: usize,
+    annotation_scroll: usize,
+    pdf_annotations: Option<Vec<(i32, String)>>,
     thumb_scroll: usize,
     thumb_cache: HashMap<i32, ThumbnailCache>,
 
     active_tool: ActiveTool,
     show_annotations: bool,
     overlays: Vec<UserOverlay>,
+    highlight_settings: highlight::Settings,
     signatures: Vec<SignatureStampData>,
     active_sig_idx: Option<usize>,
     selected_overlay_idx: Option<usize>,
     is_resizing_overlay: bool,
     is_moving_overlay: bool,
     watermark_text: Option<String>,
+    watermark_settings: watermark::Settings,
     page_bg_tint: Option<(u8, u8, u8)>,
     header_footer_text: Option<String>,
     show_page_numbers: bool,
@@ -805,15 +927,17 @@ impl AppState {
             cur_page_h_pt: 842.0,
             spread_mode: false,
             cover_mode: false,
-            fit_width: false,
+            fit_mode: FitMode::None,
             pending_align_top: false,
             pending_align_bottom: false,
             dark_mode: false,
-            theme_bg_color: 0x00323232,
+            theme: AppTheme::Light,
             is_fullscreen: false,
             saved_placement: wp,
             rotation: 0,
             zoom: 1.0,
+            primary_screen_height: unsafe { GetSystemMetrics(SM_CYSCREEN) },
+            displayed_zoom: 1.0,
             pan_x: 0,
             pan_y: 0,
             is_dragging: false,
@@ -823,7 +947,8 @@ impl AppState {
             drag_start_y: 0,
             drag_cur_x: 0,
             drag_cur_y: 0,
-            pencil_trace: Vec::new(),
+            pencil_trace: None,
+            pencil_style: pencil::Style::default(),
             pixels: Vec::new(),
             bmp_width: 0,
             bmp_height: 0,
@@ -845,20 +970,25 @@ impl AppState {
             active_match: 0,
             goto_input: String::new(),
             bookmarks: Vec::new(),
-            show_sidebar: true,
+            show_sidebar: false,
+            window_dpi: 96,
             sidebar_tab: SidebarTab::Thumbnails,
             bookmark_scroll: 0,
+            annotation_scroll: 0,
+            pdf_annotations: None,
             thumb_scroll: 0,
             thumb_cache: HashMap::new(),
             active_tool: ActiveTool::TextSelect,
             show_annotations: true,
             overlays: Vec::new(),
+            highlight_settings: highlight::Settings::default(),
             signatures: Vec::new(),
             active_sig_idx: None,
             selected_overlay_idx: None,
             is_resizing_overlay: false,
             is_moving_overlay: false,
             watermark_text: None,
+            watermark_settings: watermark::Settings::default(),
             page_bg_tint: None,
             header_footer_text: None,
             show_page_numbers: false,
@@ -938,6 +1068,18 @@ impl AppState {
             FPDFText_ClosePage(text_page);
             FPDF_ClosePage(page);
             if char_idx >= 0 { Some((page_idx, char_idx)) } else { None }
+        }
+    }
+
+    fn update_text_drag(&mut self, x: i32, y: i32) {
+        let Some(selection) = &self.text_selection else { return; };
+        let (x, y) = if self.active_tool == ActiveTool::Highlight {
+            if self.rotation % 2 == 0 { (x, self.mouse_down_y) } else { (self.mouse_down_x, y) }
+        } else { (x, y) };
+        if let Some((page, index)) = self.get_char_index_at_client_pos(x, y) {
+            if page == selection.page_index {
+                self.text_selection = self.build_text_selection(page, selection.anchor_char, index);
+            }
         }
     }
 
@@ -1052,7 +1194,7 @@ impl AppState {
             LinkTarget::InternalPage(target_page) => {
                 let p = *target_page;
                 self.go_to_page(p, hwnd);
-                self.status_msg = Some(format!("🔗 내부 링크 이동: {}페이지", p + 1));
+                self.status_msg = Some(format!("내부 링크 이동: {}페이지", p + 1));
                 update_window_title(hwnd, self);
             }
             LinkTarget::ExternalUri(uri) => {
@@ -1061,7 +1203,7 @@ impl AppState {
                 unsafe {
                     ShellExecuteW(hwnd, w_open.as_ptr(), w_uri.as_ptr(), null(), null(), SW_SHOWNORMAL);
                 }
-                self.status_msg = Some(format!("🌐 외부 링크 열기: {}", uri));
+                self.status_msg = Some(format!("외부 링크 열기: {}", uri));
                 update_window_title(hwnd, self);
             }
         }
@@ -1138,8 +1280,9 @@ impl AppState {
             self.file_name = String::from("제목 없음-1.pdf");
             self.page_count = FPDF_GetPageCount(self.doc);
             self.current_page = 0;
-            self.overlays.clear();
-            self.bookmarks.clear();
+            self.reset_document_edits();
+            self.load_bookmarks();
+            self.select_sidebar(None, hwnd);
             self.text_selection = None;
             self.clear_thumbnail_cache();
             self.thumb_scroll = 0;
@@ -1204,27 +1347,28 @@ impl AppState {
         unsafe {
             // Save a separate document so retries cannot duplicate annotations or
             // mutate the editable in-memory document on an I/O failure.
-            let document_bytes = annotations::serialize_document(self.doc, None)?;
-            let copy = annotations::PdfDocument::from_bytes(&document_bytes)?;
-            annotations::write_overlays(copy.0, &self.overlays)?;
-            let mut ctx = FileWriteContext {
-                fw: FPDF_FILEWRITE { version: 1, WriteBlock: Some(write_block_cb) },
-                buf: Vec::new(),
-            };
-            let ok = if let Some(ver) = version {
-                FPDF_SaveWithVersion(copy.0, &mut ctx.fw, 0, ver)
-            } else {
-                FPDF_SaveAsCopy(copy.0, &mut ctx.fw, 0)
-            };
-            if ok == 0 || ctx.buf.is_empty() {
-                return Err("PDFium 문서 저장 실패".to_string());
-            }
-            annotations::atomic_write(Path::new(path), &ctx.buf)?;
+            let copy = self.export_copy()?;
+            let bytes = annotations::serialize_document(copy.doc(), version)?;
+            annotations::atomic_write(Path::new(path), &bytes)?;
             self.current_path = Some(path.to_string());
             self.file_name = Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path).to_string();
             self.mark_saved()?;
             Ok(())
         }
+    }
+
+    /// Edits that belong to one document must not follow into the next one.
+    fn reset_document_edits(&mut self) {
+        self.overlays.clear();
+        self.watermark_text = None;
+        self.watermark_settings = watermark::Settings::default();
+        self.page_bg_tint = None;
+        self.header_footer_text = None;
+        self.show_page_numbers = false;
+        self.show_bates_numbers = false;
+        self.selected_overlay_idx = None;
+        self.pencil_trace = None;
+        self.input_mode = InputMode::Normal;
     }
 
     fn load_file(&mut self, path: &str) -> Result<(), String> {
@@ -1247,12 +1391,14 @@ impl AppState {
         self.current_page = 0;
         self.rotation = 0;
         self.zoom = 1.0;
+        self.fit_mode = FitMode::None;
+        self.displayed_zoom = 1.0;
         self.pan_x = 0;
         self.pan_y = 0;
-        self.pending_align_top = self.fit_width;
+        self.pending_align_top = true;
         self.pending_align_bottom = false;
         self.pixels.clear();
-        self.overlays.clear();
+        self.reset_document_edits();
         self.clear_thumbnail_cache();
         self.hovered_link = None;
         self.text_selection = None;
@@ -1271,7 +1417,7 @@ impl AppState {
         self.thumb_scroll = 0;
         self.file_name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path).to_string();
         self.load_bookmarks();
-        self.show_sidebar = true;
+        self.show_sidebar = false;
         self.sidebar_tab = SidebarTab::Thumbnails;
         self.overlays = unsafe { annotations::take_managed_overlays(self.doc) };
         self.history = history::EditHistory::default();
@@ -1360,6 +1506,7 @@ impl AppState {
                 for overlay in &mut self.overlays { if overlay.page_index>=insert_idx { overlay.page_index+=added; } }
                 self.overlays.extend(annotations::take_managed_overlays(self.doc));
                 self.page_count = FPDF_GetPageCount(self.doc);
+                self.load_bookmarks();
                 self.clear_thumbnail_cache();
                 self.status_msg = Some(format!("PDF 병합/삽입 완료! (총 {}페이지)", self.page_count));
                 self.refresh_view(hwnd, true);
@@ -1381,15 +1528,26 @@ impl AppState {
             if new_doc.is_null() {
                 return;
             }
+            let source = match self.export_copy() {
+                Ok(source) => source,
+                Err(err) => {
+                    FPDF_CloseDocument(new_doc);
+                    self.status_msg = Some(format!("페이지 추출 실패: {}", err));
+                    update_window_title(hwnd, self);
+                    return;
+                }
+            };
             let range_str = CString::new(format!("{}", self.current_page + 1)).unwrap();
-            if FPDF_ImportPages(new_doc, self.doc, range_str.as_ptr(), 0) != 0 {
+            if FPDF_ImportPages(new_doc, source.doc(), range_str.as_ptr(), 0) != 0 {
                 let mut ctx = FileWriteContext {
                     fw: FPDF_FILEWRITE { version: 1, WriteBlock: Some(write_block_cb) },
                     buf: Vec::new(),
                 };
                 if FPDF_SaveAsCopy(new_doc, &mut ctx.fw, 0) != 0 && !ctx.buf.is_empty() {
-                    let _ = fs::write(&save_path, &ctx.buf);
-                    self.status_msg = Some(format!("{}페이지 추출 저장 완료: {}", self.current_page + 1, save_path));
+                    self.status_msg = Some(match annotations::atomic_write(Path::new(&save_path), &ctx.buf) {
+                        Ok(()) => format!("{}페이지 추출 저장 완료: {}", self.current_page + 1, save_path),
+                        Err(err) => format!("페이지 추출 실패: {}", err),
+                    });
                 }
             }
             FPDF_CloseDocument(new_doc);
@@ -1422,82 +1580,43 @@ impl AppState {
         if self.doc.is_null() || self.page_count <= 0 {
             return;
         }
-        unsafe {
-            let page = FPDF_LoadPage(self.doc, self.current_page);
-            if !page.is_null() {
-                let w = FPDF_GetPageWidth(page) as f32;
-                let h = FPDF_GetPageHeight(page) as f32;
-                for ov in self.overlays.iter().filter(|o| o.page_index == self.current_page && o.kind == OverlayKind::Redaction) {
-                    let rx = (ov.x1.min(ov.x2) as f32) * w;
-                    let ry = (1.0 - ov.y1.max(ov.y2) as f32) * h;
-                    let rw = ((ov.x2 - ov.x1).abs() as f32) * w;
-                    let rh = ((ov.y2 - ov.y1).abs() as f32) * h;
-                    let rect_obj = FPDFPageObj_CreateNewRect(rx, ry, rw.max(2.0), rh.max(2.0));
-                    if !rect_obj.is_null() {
-                        FPDFPageObj_SetFillColor(rect_obj, 0, 0, 0, 255);
-                        FPDFPath_SetDrawMode(rect_obj, 1, 0);
-                        FPDFPage_InsertObject(page, rect_obj);
-                    }
-                }
-                for ov in self.overlays.iter().filter(|o| o.page_index == self.current_page) {
-                    if matches!(ov.kind, OverlayKind::FormText | OverlayKind::FormDropdown) && !ov.label.is_empty() {
-                        let tx = (ov.x1.min(ov.x2) as f64) * (w as f64) + 4.0;
-                        let ty = (1.0 - ov.y1.max(ov.y2) as f64) * (h as f64) + 6.0;
-                        Self::insert_pdf_text_object(self.doc, page, &ov.label, tx, ty, 11.0);
-                    }
-                }
-                let dll_name = to_wstring("pdfium.dll");
-                let hmod = GetModuleHandleW(dll_name.as_ptr());
-                if !hmod.is_null() {
-                    type NewImgObjFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
-                    type SetBmpFn = unsafe extern "C" fn(*mut *mut c_void, c_int, *mut c_void, *mut c_void) -> c_int;
-                    let s_new = CString::new("FPDFPageObj_NewImageObj").unwrap();
-                    let s_set = CString::new("FPDFImageObj_SetBitmap").unwrap();
-                    if let (Some(f_new), Some(f_set)) = (
-                        GetProcAddress(hmod, s_new.as_ptr() as *const u8),
-                        GetProcAddress(hmod, s_set.as_ptr() as *const u8),
-                    ) {
-                        let new_img_obj: NewImgObjFn = std::mem::transmute(f_new);
-                        let set_bmp: SetBmpFn = std::mem::transmute(f_set);
-                        for ov in self.overlays.iter().filter(|o| o.page_index == self.current_page) {
-                            if let OverlayKind::SignatureImage(sig_idx) = ov.kind {
-                                if let Some(sig) = self.signatures.get(sig_idx) {
-                                    let fpdf_bmp = FPDFBitmap_Create(sig.width, sig.height, 1);
-                                    if !fpdf_bmp.is_null() {
-                                        let dst_buf = FPDFBitmap_GetBuffer(fpdf_bmp);
-                                        let stride = FPDFBitmap_GetStride(fpdf_bmp) as usize;
-                                        let row_bytes = (sig.width * 4) as usize;
-                                        for y in 0..(sig.height as usize) {
-                                            let src_ptr = sig.raw_bgra.as_ptr().add(y * row_bytes);
-                                            let dst_ptr = dst_buf.add(y * stride);
-                                            copy_nonoverlapping(src_ptr, dst_ptr, row_bytes);
-                                        }
-                                        let img_obj = new_img_obj(self.doc);
-                                        if !img_obj.is_null() {
-                                            let mut p_page = page;
-                                            set_bmp(&mut p_page, 1, img_obj, fpdf_bmp);
-                                            let rx = (ov.x1.min(ov.x2) as f64) * (w as f64);
-                                            let rw = ((ov.x2 - ov.x1).abs() as f64 * (w as f64)).max(24.0);
-                                            let rh = ((ov.y2 - ov.y1).abs() as f64 * (h as f64)).max(18.0);
-                                            let ry = (1.0 - ov.y1.max(ov.y2) as f64) * (h as f64);
-                                            FPDFPageObj_Transform(img_obj, rw, 0.0, 0.0, rh, rx, ry);
-                                            FPDFPage_InsertObject(page, img_obj);
-                                        }
-                                        FPDFBitmap_Destroy(fpdf_bmp);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                FPDFPage_GenerateContent(page);
-                FPDFPage_Flatten(page, 0);
-                FPDF_ClosePage(page);
-                self.thumb_cache.remove(&self.current_page);
-                self.status_msg = Some("현재 페이지 주석/양식/서명 평면화(Flatten) 완료".to_string());
-                self.refresh_view(hwnd, true);
-            }
-        }
+        let page_index = self.current_page;
+        self.status_msg = Some(match self.try_flatten(page_index) {
+            Ok(()) => "현재 페이지 주석/양식/서명 평면화(Flatten) 완료".to_string(),
+            Err(err) => format!("평면화 실패: {}", err),
+        });
+        self.clear_thumbnail_cache();
+        self.refresh_view(hwnd, true);
+    }
+
+    /// Other pages, the watermark and the background stay editable.
+    fn try_flatten(&mut self, page_index: i32) -> Result<(), String> {
+        let mut part = AppState::new();
+        let (mine, rest): (Vec<_>, Vec<_>) = self.overlays.iter().cloned().partition(|o| o.page_index == page_index);
+        part.overlays = mine;
+        part.signatures = self.signatures.clone();
+        part.doc = self.doc;
+        let result = part.export_copy();
+        part.doc = null_mut(); // borrowed above; AppState closes what it owns
+        let export = result?;
+        let bytes = unsafe {
+            let page = bake::Page::load(export.doc(), page_index)?;
+            if FPDFPage_Flatten(page.0, 0) == 0 { return Err("페이지 주석 병합 실패".into()); }
+            drop(page);
+            annotations::serialize_document(export.doc(), None)?
+        };
+        let doc = unsafe { annotations::PdfDocument::from_bytes(&bytes)? };
+        unsafe { FPDF_CloseDocument(self.doc); }
+        self.doc = doc.0;
+        std::mem::forget(doc);
+        self.pdf_bytes = bytes;
+        self.overlays = rest;
+        self.selected_overlay_idx = None;
+        self.text_selection = None;
+        self.search_matches.clear();
+        self.history.native_cache = None;
+        self.load_bookmarks();
+        Ok(())
     }
 
     fn compare_with_other_pdf(&mut self, hwnd: HWND) {
@@ -1707,13 +1826,16 @@ impl AppState {
 • [양식 > 텍스트 필드 추가] 후 클릭하여 키보드로 직접 타이핑(Tab: 다음 필드, Enter: 확정)할 수 있습니다.
 
 [텍스트 드래그 선택 & 우클릭 팝업 메뉴]
-• [🔤 선택] 도구로 텍스트를 드래그한 뒤 우클릭하면 [복사(Ctrl+C)], [형광펜 강조 추가], [문서에서 이 단어 검색] 메뉴가 실행됩니다.";
+• [선택] 도구로 텍스트를 드래그한 뒤 우클릭하면 [복사(Ctrl+C)], [형광펜 강조 추가], [문서에서 이 단어 검색] 메뉴가 실행됩니다.";
         let w_help = to_wstring(help_text);
         let w_caption = to_wstring(&format!("DaPDF(v{}) Viewer - 도움말", APP_VERSION));
         unsafe { MessageBoxW(hwnd, w_help.as_ptr(), w_caption.as_ptr(), MB_OK | MB_ICONINFORMATION) };
     }
 
     fn load_bookmarks(&mut self) {
+        self.pdf_annotations = None;
+        self.annotation_scroll = 0;
+        self.bookmark_scroll = 0;
         self.bookmarks.clear();
         if self.doc.is_null() {
             return;
@@ -1804,7 +1926,7 @@ impl AppState {
                 self.current_page = page as i32;
                 self.pan_x = 0;
                 self.pan_y = 0;
-                self.pending_align_top = self.fit_width;
+                self.pending_align_top = self.fit_mode != FitMode::None;
             }
         }
         self.search_matches.clear();
@@ -1825,7 +1947,7 @@ impl AppState {
                 self.current_page = target_page;
                 self.pan_x = 0;
                 self.pan_y = 0;
-                self.pending_align_top = self.fit_width;
+                self.pending_align_top = self.fit_mode != FitMode::None;
                 self.search_matches = matches;
                 self.active_match = 0;
                 self.status_msg = Some(format!("{}페이지에서 검색됨", target_page + 1));
@@ -1857,6 +1979,8 @@ impl AppState {
                             points: Vec::new(),
                             label: String::from("REDACTED"),
                             checked: false,
+                            highlight_color: highlight::LEGACY_COLOR,
+                            pencil_style: pencil::Style::default(),
                         });
                         count += 1;
                     }
@@ -1895,7 +2019,7 @@ impl AppState {
                 self.current_page = next_page;
                 self.pan_x = 0;
                 self.pan_y = 0;
-                self.pending_align_top = self.fit_width;
+                self.pending_align_top = self.fit_mode != FitMode::None;
                 self.active_match = if forward { 0 } else { matches.len() - 1 };
                 self.search_matches = matches;
                 self.refresh_view(hwnd, true);
@@ -1930,7 +2054,51 @@ impl AppState {
     }
 
     fn sidebar_offset(&self) -> i32 {
-        if self.show_sidebar { self.sidebar_width } else { 0 }
+        self.sidebar_rail_width() + if self.show_sidebar { self.sidebar_width } else { 0 }
+    }
+
+    fn sidebar_rail_width(&self) -> i32 {
+        toolbar_scale(SIDEBAR_RAIL_WIDTH, self.window_dpi)
+    }
+
+    fn sidebar_rail_row_height(&self) -> i32 {
+        toolbar_scale(SIDEBAR_RAIL_ROW_HEIGHT, self.window_dpi)
+    }
+
+    fn select_sidebar(&mut self, tab: Option<SidebarTab>, hwnd: HWND) {
+        self.show_sidebar = tab.is_some();
+        if let Some(tab) = tab {
+            self.sidebar_tab = tab;
+        }
+
+        if tab == Some(SidebarTab::Search) && !self.doc.is_null() {
+            self.input_mode = InputMode::Search;
+            self.search_caret_visible = true;
+        } else if self.input_mode == InputMode::Search {
+            self.input_mode = InputMode::Normal;
+            self.search_composition.clear();
+            let was_composing = self.search_ime_active;
+            self.search_ime_active = false;
+            if was_composing {
+                ime::cancel_search_composition(hwnd);
+            }
+        }
+    }
+
+    fn set_sidebar(&mut self, tab: Option<SidebarTab>, hwnd: HWND) {
+        let was_open = self.show_sidebar;
+        self.select_sidebar(tab, hwnd);
+        self.refresh_view(hwnd, was_open != self.show_sidebar);
+    }
+
+    fn toggle_sidebar(&mut self, tab: SidebarTab, hwnd: HWND) {
+        let open = self.show_sidebar && self.sidebar_tab == tab;
+        self.set_sidebar(if open { None } else { Some(tab) }, hwnd);
+    }
+
+    fn annotation_rows(&self) -> impl Iterator<Item = (i32, &str)> {
+        self.pdf_annotations.iter().flatten().map(|(page, text)| (*page, text.as_str()))
+            .chain(self.overlays.iter().filter_map(annotations::sidebar_row))
     }
 
     fn search_summary(&self) -> String {
@@ -1961,12 +2129,15 @@ impl AppState {
     }
 
     fn align_vertical_pan_if_needed(&mut self, viewport_h: i32) {
+        let max_pan = ((self.bmp_height - viewport_h) / 2 + PAGE_VERTICAL_MARGIN).max(0);
         if self.pending_align_top {
             self.pending_align_top = false;
-            self.pan_y = if self.bmp_height > viewport_h - 24 { (self.bmp_height - viewport_h) / 2 + 12 } else { 0 };
+            self.pan_y = max_pan;
         } else if self.pending_align_bottom {
             self.pending_align_bottom = false;
-            self.pan_y = if self.bmp_height > viewport_h - 24 { -((self.bmp_height - viewport_h) / 2 + 12) } else { 0 };
+            self.pan_y = -max_pan;
+        } else {
+            self.pan_y = self.pan_y.clamp(-max_pan, max_pan);
         }
     }
 
@@ -2003,16 +2174,23 @@ impl AppState {
 
             let gap = if !page2.is_null() { SPREAD_GAP } else { 0 };
             let avail_w = (canvas_w - 32 - gap).max(50) as f64;
-            let avail_h = (viewport_h - 24).max(50) as f64;
-            let total_pdf_w = w1 + w2;
-            let max_pdf_h = h1.max(h2);
-            let base_scale = if self.fit_width { avail_w / total_pdf_w } else { (avail_w / total_pdf_w).min(avail_h / max_pdf_h) };
-            let final_scale = base_scale * self.zoom;
+            let reference_height = if self.primary_screen_height > 0 { self.primary_screen_height } else { client_h };
+            let reference_pixels = (reference_height - 2 * PAGE_VERTICAL_MARGIN).max(1);
+            let reference_scale = f64::from(reference_pixels) / A4_HEIGHT_PT;
+            let base_scale = match self.fit_mode {
+                FitMode::None => reference_scale,
+                FitMode::Width => avail_w / (w1 + w2).max(1.0),
+                FitMode::Height => f64::from((viewport_h - 2 * PAGE_VERTICAL_MARGIN).max(1)) / h1.max(h2).max(1.0),
+            };
+            // Limit raster size uniformly so large pages keep their aspect ratio.
+            let raster_limit = f64::from(4096.max(reference_pixels));
+            let final_scale = (base_scale * self.zoom).min(raster_limit / w1.max(w2).max(h1).max(h2).max(1.0));
+            self.displayed_zoom = final_scale / reference_scale;
 
-            let target_w1 = ((w1 * final_scale) as i32).clamp(1, 4096);
-            let target_h1 = ((h1 * final_scale) as i32).clamp(1, 4096);
+            let target_w1 = ((w1 * final_scale).round() as i32).max(1);
+            let target_h1 = ((h1 * final_scale).round() as i32).max(1);
             let (target_w2, target_h2) = if !page2.is_null() {
-                (((w2 * final_scale) as i32).clamp(1, 4096), ((h2 * final_scale) as i32).clamp(1, 4096))
+                (((w2 * final_scale).round() as i32).max(1), ((h2 * final_scale).round() as i32).max(1))
             } else {
                 (0, 0)
             };
@@ -2037,7 +2215,7 @@ impl AppState {
                 return;
             }
 
-            let bg_val: u8 = if self.dark_mode { 0x14 } else { 0x32 };
+            let bg_val = self.theme.canvas() as u8;
             let total_row_bytes = (total_w * 4) as usize;
             self.pixels.resize(total_row_bytes * (total_h as usize), 0);
             for chunk in self.pixels.chunks_exact_mut(4) {
@@ -2077,8 +2255,24 @@ impl AppState {
                 0xFFFFFFFF
             };
             FPDFBitmap_FillRect(bitmap, 0, 0, w, h, fill_color);
+            if self.watermark_settings.behind {
+                if let Some(text) = &self.watermark_text {
+                    let stride = FPDFBitmap_GetStride(bitmap) as usize;
+                    let pixels = std::slice::from_raw_parts_mut(FPDFBitmap_GetBuffer(bitmap), stride * h as usize);
+                    let points = if self.rotation % 2 == 1 { FPDF_GetPageHeight(page) } else { FPDF_GetPageWidth(page) };
+                    watermark::paint(pixels, w, h, stride, points, text, &self.watermark_settings);
+                }
+            }
             let render_flags = if self.show_annotations { FPDF_ANNOT | FPDF_LCD_TEXT } else { FPDF_LCD_TEXT };
             FPDF_RenderPageBitmap(bitmap, page, 0, 0, w, h, self.rotation, render_flags);
+            if !self.watermark_settings.behind {
+                if let Some(text) = &self.watermark_text {
+                    let stride = FPDFBitmap_GetStride(bitmap) as usize;
+                    let pixels = std::slice::from_raw_parts_mut(FPDFBitmap_GetBuffer(bitmap), stride * h as usize);
+                    let points = if self.rotation % 2 == 1 { FPDF_GetPageHeight(page) } else { FPDF_GetPageWidth(page) };
+                    watermark::paint(pixels, w, h, stride, points, text, &self.watermark_settings);
+                }
+            }
 
             let buffer = FPDFBitmap_GetBuffer(bitmap);
             let stride = FPDFBitmap_GetStride(bitmap) as usize;
@@ -2192,11 +2386,11 @@ impl AppState {
         if force_rerender {
             self.pixels.clear();
         }
-        update_window_title(hwnd, self);
         unsafe {
             let mut rc: RECT = zeroed();
             GetClientRect(hwnd, &mut rc);
             self.render_current_page(rc.right - rc.left, rc.bottom - rc.top);
+            update_window_title(hwnd, self);
             InvalidateRect(hwnd, null(), 0);
         }
     }
@@ -2210,7 +2404,7 @@ impl AppState {
             self.current_page = next;
             self.pan_x = 0;
             self.pan_y = 0;
-            self.pending_align_top = self.fit_width;
+            self.pending_align_top = true;
             self.pending_align_bottom = false;
             self.hovered_link = None;
             self.text_selection = None;
@@ -2239,6 +2433,15 @@ impl AppState {
             let avail_h = (rc.bottom - rc.top) - self.top_bar_offset() - self.bottom_bar_offset();
             match self.sidebar_tab {
                 SidebarTab::Search => {},
+                SidebarTab::Annotations => {
+                    let max_rows = ((avail_h - SIDEBAR_TAB_HEIGHT - 4) / BOOKMARK_ROW_HEIGHT).max(1) as usize;
+                    let max_scroll = self.annotation_rows().count().saturating_sub(max_rows);
+                    if wheel_delta < 0 {
+                        self.annotation_scroll = (self.annotation_scroll + 3).min(max_scroll);
+                    } else if wheel_delta > 0 {
+                        self.annotation_scroll = self.annotation_scroll.saturating_sub(3);
+                    }
+                }
                 SidebarTab::Bookmarks => {
                     let max_rows = ((avail_h - SIDEBAR_TAB_HEIGHT) / BOOKMARK_ROW_HEIGHT).max(1) as usize;
                     let max_scroll = self.bookmarks.len().saturating_sub(max_rows);
@@ -2275,7 +2478,7 @@ impl AppState {
         unsafe { GetClientRect(hwnd, &mut rc) };
         let viewport_h = (rc.bottom - rc.top) - self.top_bar_offset() - self.bottom_bar_offset();
         if self.bmp_height > viewport_h - 16 {
-            let max_pan = (self.bmp_height - viewport_h) / 2 + 12;
+            let max_pan = (self.bmp_height - viewport_h) / 2 + PAGE_VERTICAL_MARGIN;
             let min_pan = -max_pan;
             if scroll_down && self.pan_y > min_pan {
                 self.pan_y = (self.pan_y - 110).max(min_pan);
@@ -2290,12 +2493,12 @@ impl AppState {
         self.change_page(if scroll_down { 1 } else { -1 }, hwnd);
     }
 
-    fn toggle_fit_width(&mut self, hwnd: HWND) {
-        self.fit_width = !self.fit_width;
+    fn toggle_fit(&mut self, mode: FitMode, hwnd: HWND) {
+        self.fit_mode = if self.fit_mode == mode { FitMode::None } else { mode };
         self.zoom = 1.0;
         self.pan_x = 0;
         self.pan_y = 0;
-        self.pending_align_top = self.fit_width;
+        self.pending_align_top = true;
         self.refresh_view(hwnd, true);
     }
 
@@ -2307,6 +2510,28 @@ impl AppState {
         self.pan_x = 0;
         self.pan_y = 0;
         self.refresh_view(hwnd, true);
+    }
+
+    fn apply_windows_theme(&mut self, hwnd: HWND) {
+        let theme = AppTheme::from_windows();
+        if self.theme == theme {
+            return;
+        }
+
+        self.theme = theme;
+        let dark = i32::from(theme == AppTheme::Dark);
+
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                (&dark as *const i32).cast(),
+                size_of::<i32>() as u32,
+            );
+            // The bitmap includes the background between and around spread pages.
+            self.pixels.clear();
+            InvalidateRect(hwnd, null(), 0);
+        }
     }
 
     fn toggle_dark_mode(&mut self, hwnd: HWND) {
@@ -2324,6 +2549,7 @@ impl AppState {
                 let mut mi: MONITORINFO = zeroed();
                 mi.cbSize = size_of::<MONITORINFO>() as u32;
                 if GetMonitorInfoW(hmonitor, &mut mi) != 0 {
+                    self.select_sidebar(None, hwnd);
                     self.saved_menu = windows_sys::Win32::UI::WindowsAndMessaging::GetMenu(hwnd);
                     SetMenu(hwnd, null_mut());
                     SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !WS_OVERLAPPEDWINDOW) as isize);
@@ -2345,6 +2571,7 @@ impl AppState {
                 SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | 0x0003);
                 self.is_fullscreen = false;
             }
+            self.pending_align_top = true;
             self.refresh_view(hwnd, true);
         }
     }
@@ -2368,12 +2595,13 @@ impl AppState {
     }
 
     fn change_zoom(&mut self, factor: f64, hwnd: HWND) {
-        let next_zoom = (self.zoom * factor).clamp(0.25, 5.0);
-        if (next_zoom - self.zoom).abs() > 0.001 {
-            let ratio = next_zoom / self.zoom;
+        let next_zoom = (self.displayed_zoom * factor)
+            .clamp(0.25_f64.min(self.displayed_zoom), 5.0_f64.max(self.displayed_zoom));
+        if (next_zoom - self.displayed_zoom).abs() > 0.001 {
+            let ratio = next_zoom / self.displayed_zoom;
             self.pan_x = (self.pan_x as f64 * ratio) as i32;
             self.pan_y = (self.pan_y as f64 * ratio) as i32;
-            self.zoom = next_zoom;
+            self.zoom = if self.fit_mode == FitMode::None { next_zoom } else { self.zoom * ratio };
             self.refresh_view(hwnd, true);
         }
     }
@@ -2381,9 +2609,10 @@ impl AppState {
     fn reset_view(&mut self, hwnd: HWND) {
         self.zoom = 1.0;
         self.rotation = 0;
-        self.fit_width = false;
+        self.fit_mode = FitMode::None;
         self.pan_x = 0;
         self.pan_y = 0;
+        self.pending_align_top = true;
         self.clear_thumbnail_cache();
         self.refresh_view(hwnd, true);
     }
@@ -2415,7 +2644,8 @@ impl AppState {
 
     fn is_toolbar_btn_active(&self, id: u16) -> bool {
         match id {
-            IDM_VIEW_FIT_WIDTH => self.fit_width,
+            IDM_VIEW_FIT_WIDTH => self.fit_mode == FitMode::Width,
+            IDM_VIEW_FIT_HEIGHT => self.fit_mode == FitMode::Height,
             IDM_VIEW_SPREAD => self.spread_mode,
             IDM_THEME_DARK_DOC => self.dark_mode,
             IDM_VIEW_BOOKMARKS => self.show_sidebar && self.sidebar_tab == SidebarTab::Bookmarks,
@@ -2441,6 +2671,9 @@ impl Drop for AppState {
 }
 
 unsafe fn load_signature_image_from_file(path: &str) -> Option<SignatureStampData> {
+    load_image_from_file(path, true)
+}
+unsafe fn load_image_from_file(path: &str, remove_white: bool) -> Option<SignatureStampData> {
     let mut token: usize = 0;
     let input = GdiplusStartupInput {
         GdiplusVersion: 1,
@@ -2451,6 +2684,16 @@ unsafe fn load_signature_image_from_file(path: &str) -> Option<SignatureStampDat
     if GdiplusStartup(&mut token, &input, null_mut()) != 0 {
         return None;
     }
+    struct Session(usize);
+    impl Drop for Session {
+        fn drop(&mut self) { unsafe {
+            type Shutdown = unsafe extern "system" fn(usize);
+            if let Some(proc) = gdiplus_proc(b"GdiplusShutdown\0") {
+                (std::mem::transmute::<_, Shutdown>(proc))(self.0);
+            }
+        } }
+    }
+    let _session = Session(token);
     let w_path = to_wstring(path);
     let mut gp_bmp: *mut c_void = null_mut();
     if GdipCreateBitmapFromFile(w_path.as_ptr(), &mut gp_bmp) != 0 || gp_bmp.is_null() {
@@ -2486,9 +2729,9 @@ unsafe fn load_signature_image_from_file(path: &str) -> Option<SignatureStampDat
             let g = *p.add(1);
             let r = *p.add(2);
             let mut a = *p.add(3);
-            if a > 200 && r >= 242 && g >= 242 && b >= 242 {
+            if remove_white && a > 200 && r >= 242 && g >= 242 && b >= 242 {
                 a = 0;
-            } else if a > 200 && r >= 220 && g >= 220 && b >= 220 {
+            } else if remove_white && a > 200 && r >= 220 && g >= 220 && b >= 220 {
                 let lum = ((r as u32 + g as u32 + b as u32) / 3).saturating_sub(200);
                 a = ((255u32.saturating_sub(lum * 4)).min(255)) as u8;
             }
@@ -2626,16 +2869,49 @@ unsafe fn draw_left_sidebar_panel(hdc: *mut c_void, client_w: i32, client_h: i32
     let top_off = state.top_bar_offset();
     let bot_off = state.bottom_bar_offset();
     let panel_bottom = client_h - bot_off;
+    if panel_bottom <= top_off { return; }
+    let rail_background = state.theme.color(0x00E8E8E8, 0x001B1B1C);
+    let foreground = state.theme.color(0x00444444, 0x00DDDDDD);
+    let rail = RECT { left: 0, top: top_off, right: state.sidebar_rail_width(), bottom: panel_bottom };
+    let row_height = state.sidebar_rail_row_height();
+    let icon_size = toolbar_scale(SIDEBAR_RAIL_ICON_SIZE, state.window_dpi);
+    let saved_rail = windows_sys::Win32::Graphics::Gdi::SaveDC(hdc);
+    windows_sys::Win32::Graphics::Gdi::IntersectClipRect(hdc, 0, top_off, rail.right, panel_bottom);
+    let brush = CreateSolidBrush(rail_background);
+    FillRect(hdc, &rail, brush);
+    DeleteObject(brush as _);
+    let rail_font = create_icon_font(icon_size);
+    for (slot, &(tab, icon, _)) in SIDEBAR_TABS.iter().enumerate() {
+        let top = top_off + slot as i32 * row_height;
+        let active = state.show_sidebar && state.sidebar_tab == tab;
+        let background = if active { state.theme.color(0x00D8E6F5, 0x0044382B) } else { rail_background };
+        if active {
+            let row = RECT { top, bottom: top + row_height, ..rail };
+            let brush = CreateSolidBrush(background);
+            FillRect(hdc, &row, brush);
+            DeleteObject(brush as _);
+        }
+        let left = (rail.right - icon_size) / 2;
+        let top = top + (row_height - icon_size) / 2;
+        draw_ui_icon(hdc, rail_font, RECT { left, top, right: left + icon_size, bottom: top + icon_size }, icon, foreground);
+    }
+    DeleteObject(rail_font);
+    windows_sys::Win32::Graphics::Gdi::RestoreDC(hdc, saved_rail);
+    if !state.show_sidebar { return; }
+
+    let saved_panel = windows_sys::Win32::Graphics::Gdi::SaveDC(hdc);
+    windows_sys::Win32::Graphics::Gdi::SetViewportOrgEx(hdc, rail.right, 0, null_mut());
     let panel_rc = RECT { left: 0, top: top_off, right: state.sidebar_width, bottom: panel_bottom };
-    let panel_brush = CreateSolidBrush(0x00252526);
+    let panel_brush = CreateSolidBrush(state.theme.color(0x00F3F3F3, 0x00252526));
     FillRect(hdc, &panel_rc, panel_brush);
     DeleteObject(panel_brush as _);
     let divider = RECT { left: state.sidebar_width - 3, top: top_off, right: state.sidebar_width, bottom: panel_bottom };
-    let divider_brush = CreateSolidBrush(0x00555555);
+    let divider_brush = CreateSolidBrush(state.theme.color(0x00C5C5C5, 0x00555555));
     FillRect(hdc, &divider, divider_brush); DeleteObject(divider_brush as _);
 
     let tab_bar_rc = RECT { left: 0, top: top_off, right: state.sidebar_width, bottom: top_off + SIDEBAR_TAB_HEIGHT };
-    let tab_bar_brush = CreateSolidBrush(0x001B1B1C);
+    let tab_background = state.theme.color(0x00E8E8E8, 0x001B1B1C);
+    let tab_bar_brush = CreateSolidBrush(tab_background);
     FillRect(hdc, &tab_bar_rc, tab_bar_brush);
     DeleteObject(tab_bar_brush as _);
 
@@ -2643,17 +2919,23 @@ unsafe fn draw_left_sidebar_panel(hdc: *mut c_void, client_w: i32, client_h: i32
     let old_font = SelectObject(hdc, font);
     SetBkMode(hdc, TRANSPARENT as i32);
 
-    SetTextColor(hdc, if state.sidebar_tab == SidebarTab::Thumbnails { 0x0080D8FF } else { 0x00AAAAAA });
-    let t1_lbl: Vec<u16> = format!("썸네일 ({})", state.page_count).encode_utf16().collect();
-    TextOutW(hdc, 14, top_off + 10, t1_lbl.as_ptr(), t1_lbl.len() as i32);
-
-    SetTextColor(hdc, if state.sidebar_tab == SidebarTab::Search { 0x0080D8FF } else { 0x00AAAAAA });
-    let t2_lbl: Vec<u16> = "검색".encode_utf16().collect();
-    TextOutW(hdc, 134, top_off + 10, t2_lbl.as_ptr(), t2_lbl.len() as i32);
-
-    SetTextColor(hdc, 0x00999999);
-    let close_lbl: Vec<u16> = "✕".encode_utf16().collect();
-    TextOutW(hdc, state.sidebar_width - 24, top_off + 10, close_lbl.as_ptr(), close_lbl.len() as i32);
+    let header_icon_size = toolbar_scale(ICON_SIZE, state.window_dpi).min(SIDEBAR_TAB_HEIGHT - 4);
+    let header_icon_font = create_icon_font(header_icon_size);
+    let icon_top = top_off + (SIDEBAR_TAB_HEIGHT - header_icon_size) / 2;
+    let icon_rect = |left| RECT { left, top: icon_top, right: left + header_icon_size, bottom: icon_top + header_icon_size };
+    let title = SIDEBAR_TABS.iter().find(|&&(tab, _, _)| tab == state.sidebar_tab).unwrap().2;
+    let label = if state.sidebar_tab == SidebarTab::Thumbnails {
+        format!("{title} ({})", state.page_count)
+    } else {
+        title.to_string()
+    };
+    let label: Vec<u16> = label.encode_utf16().collect();
+    SetTextColor(hdc, foreground);
+    TextOutW(hdc, 12, top_off + 10, label.as_ptr(), label.len() as i32);
+    draw_ui_icon(
+        hdc, header_icon_font, icon_rect(state.sidebar_width - (34 + header_icon_size) / 2), CLOSE_ICON,
+        state.theme.color(0x00555555, 0x00999999),
+    );
 
     let content_top = top_off + SIDEBAR_TAB_HEIGHT + 4;
     let avail_h = (panel_bottom - content_top).max(26);
@@ -2663,10 +2945,10 @@ unsafe fn draw_left_sidebar_panel(hdc: *mut c_void, client_w: i32, client_h: i32
     match state.sidebar_tab {
         SidebarTab::Search => {
             let mut field = RECT { left: 12, top: content_top + 12, right: state.sidebar_width - 12, bottom: content_top + 48 };
-            let brush = CreateSolidBrush(if state.input_mode == InputMode::Search { 0x00505050 } else { 0x00383838 });
+            let brush = CreateSolidBrush(if state.input_mode == InputMode::Search { state.theme.color(0x00FFFFFF, 0x00505050) } else { state.theme.color(0x00E2E2E2, 0x00383838) });
             FillRect(hdc, &field, brush);
             DeleteObject(brush as _);
-            SetTextColor(hdc, 0x00EEEEEE);
+            SetTextColor(hdc, state.theme.color(0x00222222, 0x00EEEEEE));
             let focused = state.input_mode == InputMode::Search;
             let label = if state.search_query.is_empty() && state.search_composition.is_empty() && !focused { "검색어 입력...".to_string() }
                 else { state.search_display_text() };
@@ -2683,11 +2965,16 @@ unsafe fn draw_left_sidebar_panel(hdc: *mut c_void, client_w: i32, client_h: i32
                 }
                 let x = (field.left + size.cx).min(field.right - 2);
                 let caret = RECT { left: x, top: field.top + 7, right: x + 2, bottom: field.bottom - 7 };
-                let brush = CreateSolidBrush(0x00FFFFFF);
+                let brush = CreateSolidBrush(state.theme.color(0x00222222, 0x00FFFFFF));
                 FillRect(hdc, &caret, brush); DeleteObject(brush as _);
             }
+            for (left, glyph) in [(12, 0xE76B), (100, 0xE76C)] {
+                let top = content_top + 64;
+                draw_ui_icon(hdc, header_icon_font, RECT { left, top, right: left + header_icon_size, bottom: top + header_icon_size }, glyph, foreground);
+            }
             let labels = [
-                (12, content_top + 64, "◀ 이전     다음 ▶".to_string()),
+                (16 + header_icon_size, content_top + 64, "이전".to_string()),
+                (104 + header_icon_size, content_top + 64, "다음".to_string()),
                 (12, content_top + 108, state.search_summary()),
                 (12, content_top + 144, "Enter: 검색·다음 / F3: 다음".into()),
                 (12, content_top + 176, "Shift+F3: 이전 / Esc: 입력 종료".into()),
@@ -2701,16 +2988,40 @@ unsafe fn draw_left_sidebar_panel(hdc: *mut c_void, client_w: i32, client_h: i32
             }
         }
         SidebarTab::Bookmarks => {
+            if state.bookmarks.is_empty() {
+                let label = to_wstring("책갈피가 없습니다.");
+                SetTextColor(hdc, foreground);
+                TextOutW(hdc, 12, content_top + 5, label.as_ptr(), (label.len() - 1) as i32);
+            }
             let max_rows = (avail_h / BOOKMARK_ROW_HEIGHT).max(1) as usize;
             for (i, bm) in state.bookmarks.iter().enumerate().skip(state.bookmark_scroll).take(max_rows) {
                 let row_idx = i - state.bookmark_scroll;
                 let y_top = content_top + (row_idx as i32) * BOOKMARK_ROW_HEIGHT;
                 let is_current = bm.page_index == state.current_page;
-                SetTextColor(hdc, if is_current { 0x0000EAFF } else { 0x00E6E6E6 });
+                SetTextColor(hdc, if is_current { state.theme.color(0x00804000, 0x0000EAFF) } else { state.theme.color(0x00222222, 0x00E6E6E6) });
                 let indent = (bm.depth.min(5) as i32) * 12;
                 let label = if bm.page_index >= 0 { format!("[p.{}] {}", bm.page_index + 1, bm.title) } else { bm.title.clone() };
                 let w_label: Vec<u16> = label.encode_utf16().collect();
                 TextOutW(hdc, 10 + indent, y_top + 5, w_label.as_ptr(), w_label.len() as i32);
+            }
+        }
+        SidebarTab::Annotations => {
+            if state.pdf_annotations.is_none() {
+                state.pdf_annotations = Some(annotations::sidebar_pdf_rows(state.doc));
+            }
+            let max_rows = (avail_h / BOOKMARK_ROW_HEIGHT).max(1) as usize;
+            let count = state.annotation_rows().count();
+            state.annotation_scroll = state.annotation_scroll.min(count.saturating_sub(max_rows));
+            SetTextColor(hdc, foreground);
+            if count == 0 {
+                let label = to_wstring("주석이 없습니다.");
+                TextOutW(hdc, 12, content_top + 5, label.as_ptr(), (label.len() - 1) as i32);
+            }
+            for (row, (page, label)) in state.annotation_rows().skip(state.annotation_scroll).take(max_rows).enumerate() {
+                let text = to_wstring(&format!("{}페이지  {}", page + 1, label));
+                let top = content_top + row as i32 * BOOKMARK_ROW_HEIGHT;
+                let mut bounds = RECT { left: 12, top, right: state.sidebar_width - 12, bottom: top + BOOKMARK_ROW_HEIGHT };
+                DrawTextW(hdc, text.as_ptr(), (text.len() - 1) as i32, &mut bounds, 0x20 | 0x4 | 0x8000 | 0x800);
             }
         }
         SidebarTab::Thumbnails => {
@@ -2744,7 +3055,7 @@ unsafe fn draw_left_sidebar_panel(hdc: *mut c_void, client_w: i32, client_h: i32
                         draw_thumbnail_outline(hdc, visible, 0x00FF6600, 2);
                     }
                 }
-                SetTextColor(hdc, if is_active { 0x0000EAFF } else { 0x00DDDDDD });
+                SetTextColor(hdc, if is_active { state.theme.color(0x00804000, 0x0000EAFF) } else { state.theme.color(0x00444444, 0x00DDDDDD) });
                 let w_p: Vec<u16> = format!("- {} -", p_idx + 1).encode_utf16().collect();
                 TextOutW(hdc, state.sidebar_width / 2 - 20, item_top + row_height - 28, w_p.as_ptr(), w_p.len() as i32);
             }
@@ -2752,6 +3063,8 @@ unsafe fn draw_left_sidebar_panel(hdc: *mut c_void, client_w: i32, client_h: i32
     }
     windows_sys::Win32::Graphics::Gdi::RestoreDC(hdc, saved_dc);
     SelectObject(hdc, old_font);
+    DeleteObject(header_icon_font);
+    windows_sys::Win32::Graphics::Gdi::RestoreDC(hdc, saved_panel);
 }
 
 unsafe fn draw_thumbnail_outline(hdc: *mut c_void, rect: RECT, color: u32, width: i32) {
@@ -2764,7 +3077,7 @@ unsafe fn draw_thumbnail_outline(hdc: *mut c_void, rect: RECT, color: u32, width
 
 // Measure with the same font used to paint; one layout drives both drawing and clicks.
 unsafe fn toolbar_layout(hdc: *mut c_void, client_w: i32, dpi: u32) -> (Vec<RECT>, i32) {
-    let scale = |value: i32| ((value as i64 * dpi.max(96) as i64 + 48) / 96) as i32;
+    let scale = |value| toolbar_scale(value, dpi);
     let margin = scale(6);
     let gap = scale(6);
     let padding = scale(10);
@@ -2777,11 +3090,13 @@ unsafe fn toolbar_layout(hdc: *mut c_void, client_w: i32, dpi: u32) -> (Vec<RECT
     }).collect();
     SelectObject(hdc, old_font);
     let vertical_margin = scale(1);
-    let height = sizes.iter().map(|s| s.cy + scale(2)).max().unwrap_or(scale(18));
+    let icon_size = scale(ICON_SIZE);
+    let height = sizes.iter().map(|s| s.cy.max(icon_size) + scale(2)).max().unwrap_or(scale(18));
     let (mut x, mut y) = (margin, vertical_margin);
     let mut rects = Vec::new();
     for (button, size) in TOOLBAR_BUTTONS.iter().zip(sizes) {
-        let width = scale(button.width).max(size.cx + padding * 2);
+        let content_width = icon_size + toolbar_icon_gap(button.label, dpi) + size.cx;
+        let width = scale(button.width).max(content_width + padding * 2);
         if x > margin && x + width > client_w - margin {
             x = margin;
             y += height + scale(2);
@@ -2794,30 +3109,49 @@ unsafe fn toolbar_layout(hdc: *mut c_void, client_w: i32, dpi: u32) -> (Vec<RECT
 
 struct StatusControl { id: u16, label: String, rect: RECT }
 
+fn status_control_icon(id: u16) -> Option<u16> {
+    match id {
+        IDM_TB_FIRST_PAGE => Some(0xE892),
+        IDM_TB_PREV_PAGE => Some(0xE76B),
+        IDM_TB_NEXT_PAGE => Some(0xE76C),
+        IDM_TB_LAST_PAGE => Some(0xE893),
+        IDM_VIEW_ZOOM_OUT => Some(0xE738),
+        IDM_VIEW_ZOOM_IN => Some(0xE710),
+        IDM_VIEW_FULLSCREEN => Some(0xE740),
+        _ => None,
+    }
+}
+
 unsafe fn status_layout(hdc: *mut c_void, client_w: i32, dpi: u32, state: &AppState) -> (Vec<StatusControl>, RECT, i32) {
     let scale = |value: i32| ((value as i64 * dpi.max(96) as i64 + 48) / 96) as i32;
     let margin = scale(6);
     let gap = scale(4);
     let old_font = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
     let labels = [
-        (IDM_TB_FIRST_PAGE,"⏮".to_string()), (IDM_TB_PREV_PAGE,"◀".to_string()),
+        (IDM_TB_FIRST_PAGE,String::new()), (IDM_TB_PREV_PAGE,String::new()),
         (IDM_TOOL_GOTO,format!("{} / {} p (이동)",state.current_page+1,state.page_count.max(1))),
-        (IDM_TB_NEXT_PAGE,"▶".to_string()), (IDM_TB_LAST_PAGE,"⏭".to_string()),
+        (IDM_TB_NEXT_PAGE,String::new()), (IDM_TB_LAST_PAGE,String::new()),
         (IDM_VIEW_SPREAD,if state.spread_mode {"2p양면"} else {"1p단면"}.to_string()),
-        (IDM_VIEW_ZOOM_OUT,"−".to_string()), (IDM_VIEW_ACTUAL_SIZE,format!("{:.0}%",state.zoom*100.0)),
-        (IDM_VIEW_ZOOM_IN,"+".to_string()), (IDM_VIEW_FULLSCREEN,"⛶ 전체화면".to_string())
+        (IDM_VIEW_ZOOM_OUT,String::new()), (IDM_VIEW_ACTUAL_SIZE,format!("{:.0}%",state.displayed_zoom*100.0)),
+        (IDM_VIEW_ZOOM_IN,String::new()), (IDM_VIEW_FULLSCREEN,"전체화면".to_string())
     ];
     let mut sizes = Vec::new();
-    for (_,label) in &labels {
-        let text:Vec<u16> = label.encode_utf16().collect(); let mut size:SIZE = zeroed();
+    for (id, label) in &labels {
+        // Reserve space for three digits even when the current value has two.
+        let layout_label = if *id == IDM_VIEW_ACTUAL_SIZE { "888%" } else { label };
+        let text:Vec<u16> = layout_label.encode_utf16().collect(); let mut size:SIZE = zeroed();
         GetTextExtentPoint32W(hdc,text.as_ptr(),text.len() as i32,&mut size); sizes.push(size);
     }
-    let sample:Vec<u16> = "📐 문서 대기 중 🔗 🌐 💡".encode_utf16().collect();
+    let sample:Vec<u16> = "문서 대기 중".encode_utf16().collect();
     let mut sample_size:SIZE = zeroed();
     GetTextExtentPoint32W(hdc,sample.as_ptr(),sample.len() as i32,&mut sample_size);
     SelectObject(hdc,old_font);
-    let row_height = sizes.iter().map(|s|s.cy).max().unwrap_or(0).max(sample_size.cy) + scale(6);
-    let widths:Vec<_> = sizes.iter().map(|s|s.cx+scale(10)).collect();
+    let icon_size = scale(ICON_SIZE);
+    let row_height = sizes.iter().map(|s|s.cy).max().unwrap_or(0).max(sample_size.cy).max(icon_size) + scale(6);
+    let widths: Vec<_> = labels.iter().zip(&sizes).map(|((id, label), size)| {
+        let icon_width = status_control_icon(*id).map_or(0, |_| icon_size + toolbar_icon_gap(label, dpi));
+        size.cx + icon_width + scale(10)
+    }).collect();
     let nav_width = widths[..5].iter().sum::<i32>()+4*gap;
     let right_width = widths[5..].iter().sum::<i32>()+4*gap;
     let mut controls = Vec::new();
@@ -2852,10 +3186,12 @@ impl AppState {
         GetClientRect(hwnd, &mut rc);
         let hdc = GetDC(hwnd);
         if !hdc.is_null() {
-            let (rects, height) = toolbar_layout(hdc, rc.right, GetDpiForWindow(hwnd));
-            let (controls,info,status_height) = status_layout(hdc,rc.right,GetDpiForWindow(hwnd),self);
+            let dpi = GetDpiForWindow(hwnd);
+            let (rects, height) = toolbar_layout(hdc, rc.right, dpi);
+            let (controls,info,status_height) = status_layout(hdc,rc.right,dpi,self);
             ReleaseDC(hwnd, hdc);
-            if self.toolbar_height != height || self.statusbar_height != status_height { self.pixels.clear(); }
+            if self.toolbar_height != height || self.statusbar_height != status_height || self.window_dpi != dpi { self.pixels.clear(); }
+            self.window_dpi = dpi;
             self.toolbar_rects = rects;
             self.toolbar_height = height;
             self.status_controls=controls;self.status_info_rect=info;self.statusbar_height=status_height;
@@ -2870,9 +3206,9 @@ fn hit_test_toolbar(state: &AppState, click_x: i32, click_y: i32) -> Option<u16>
     })
 }
 
-unsafe fn draw_top_toolbar(hdc: *mut c_void, client_w: i32, state: &AppState) {
+unsafe fn draw_top_toolbar(hdc: *mut c_void, client_w: i32, dpi: u32, state: &AppState) {
     let bar_rc = RECT { left: 0, top: 0, right: client_w, bottom: state.toolbar_height };
-    let bar_brush = CreateSolidBrush(0x002D2D30);
+    let bar_brush = CreateSolidBrush(state.theme.color(0x00F3F3F3, 0x002D2D30));
     FillRect(hdc, &bar_rc, bar_brush);
     DeleteObject(bar_brush as _);
 
@@ -2880,21 +3216,36 @@ unsafe fn draw_top_toolbar(hdc: *mut c_void, client_w: i32, state: &AppState) {
     let old_font = SelectObject(hdc, font);
     SetBkMode(hdc, TRANSPARENT as i32);
 
+    let icon_size = toolbar_scale(ICON_SIZE, dpi);
+    let icon_font = create_icon_font(icon_size);
     for (btn, btn_rc) in TOOLBAR_BUTTONS.iter().zip(&state.toolbar_rects) {
         let is_active = state.is_toolbar_btn_active(btn.id);
         let is_hover = state.hover_tb_id == Some(btn.id);
-        let bg_col = if is_active { 0x007A4B16 } else if is_hover { 0x00505055 } else { 0x003C3C40 };
+        let bg_col = if is_active { state.theme.color(0x00F5E1CA, 0x007A4B16) } else if is_hover { state.theme.color(0x00DCDCDC, 0x00505055) } else { state.theme.color(0x00E9E9E9, 0x003C3C40) };
         let btn_brush = CreateSolidBrush(bg_col);
         FillRect(hdc, btn_rc, btn_brush);
         DeleteObject(btn_brush as _);
 
-        SetTextColor(hdc, if is_active { 0x0066EAFF } else { 0x00F0F0F0 });
+        let foreground = if is_active { state.theme.color(0x00804000, 0x0066EAFF) } else { state.theme.color(0x00222222, 0x00F0F0F0) };
         let w_lbl: Vec<u16> = btn.label.encode_utf16().collect();
         let mut size: SIZE = zeroed();
         GetTextExtentPoint32W(hdc, w_lbl.as_ptr(), w_lbl.len() as i32, &mut size);
-        TextOutW(hdc, btn_rc.left + (btn_rc.right - btn_rc.left - size.cx) / 2,
-            btn_rc.top + (btn_rc.bottom - btn_rc.top - size.cy) / 2, w_lbl.as_ptr(), w_lbl.len() as i32);
+        let gap = toolbar_icon_gap(btn.label, dpi);
+        let content_width = icon_size + gap + size.cx;
+        let left = btn_rc.left + (btn_rc.right - btn_rc.left - content_width) / 2;
+        let top = btn_rc.top + (btn_rc.bottom - btn_rc.top - icon_size) / 2;
+        let icon_rect = RECT { left, top, right: left + icon_size, bottom: top + icon_size };
+        draw_ui_icon(hdc, icon_font, icon_rect, btn.icon, foreground);
+        if !w_lbl.is_empty() {
+            SetTextColor(hdc, foreground);
+            TextOutW(
+                hdc, left + icon_size + gap,
+                btn_rc.top + (btn_rc.bottom - btn_rc.top - size.cy) / 2,
+                w_lbl.as_ptr(), w_lbl.len() as i32,
+            );
+        }
     }
+    DeleteObject(icon_font);
     SelectObject(hdc, old_font);
 }
 
@@ -2908,7 +3259,7 @@ fn hit_test_status_bar(state: &AppState, click_x: i32, click_y: i32) -> Option<u
 unsafe fn draw_bottom_status_bar(hdc: *mut c_void, client_w: i32, client_h: i32, state: &AppState) {
     let top_y = client_h - state.statusbar_height;
     let bar_rc = RECT { left: 0, top: top_y, right: client_w, bottom: client_h };
-    let bar_brush = CreateSolidBrush(0x00222225);
+    let bar_brush = CreateSolidBrush(state.theme.color(0x00F3F3F3, 0x00222225));
     FillRect(hdc, &bar_rc, bar_brush);
     DeleteObject(bar_brush as _);
 
@@ -2919,38 +3270,55 @@ unsafe fn draw_bottom_status_bar(hdc: *mut c_void, client_w: i32, client_h: i32,
     let w_cm = state.cur_page_w_pt * 2.54 / 72.0;
     let h_cm = state.cur_page_h_pt * 2.54 / 72.0;
     let dim_text = if state.page_count > 0 {
-        format!("📐 {:.1} x {:.1} cm ({:.0}x{:.0} pt)", w_cm, h_cm, state.cur_page_w_pt, state.cur_page_h_pt)
+        format!("{:.1} x {:.1} cm ({:.0}x{:.0} pt)", w_cm, h_cm, state.cur_page_w_pt, state.cur_page_h_pt)
     } else {
-        String::from("📐 문서 대기 중")
+        String::from("문서 대기 중")
     };
 
-    let status_info = if let Some(ref link) = state.hovered_link {
+    let (info_icon, status_info) = if let Some(ref link) = state.hovered_link {
         match link {
-            LinkTarget::InternalPage(p) => format!("🔗 내부 링크: {}페이지로 이동 (클릭)", p + 1),
-            LinkTarget::ExternalUri(uri) => format!("🌐 웹 링크: {} (클릭)", uri),
+            LinkTarget::InternalPage(p) => (0xE71B, format!("내부 링크: {}페이지로 이동 (클릭)", p + 1)),
+            LinkTarget::ExternalUri(uri) => (0xE71B, format!("웹 링크: {} (클릭)", uri)),
         }
     } else if let Some(ref sel) = state.text_selection {
-        format!("🔤 선택됨 ({}자) - 우클릭 메뉴 또는 Ctrl+C 복사", sel.text.chars().count())
+        (0xE762, format!("선택됨 ({}자) - 우클릭 메뉴 또는 Ctrl+C 복사", sel.text.chars().count()))
     } else if let Some(ref msg) = state.status_msg {
-        format!("{}  |  💡 {}", dim_text, msg)
+        (0xED5E, format!("{}  |  {}", dim_text, msg))
     } else {
-        dim_text
+        (0xED5E, dim_text)
     };
 
-    SetTextColor(hdc, 0x00CCCCCC);
+    let info_color = state.theme.color(0x00444444, 0x00CCCCCC);
+    SetTextColor(hdc, info_color);
+    let icon_size = toolbar_scale(ICON_SIZE, state.window_dpi);
+    let icon_font = create_icon_font(icon_size);
     let w_left: Vec<u16> = status_info.encode_utf16().collect();
     let mut info=state.status_info_rect;
     info.top+=top_y;info.bottom+=top_y;
-    // A bounded, vertically centered line prevents both clipping and overlap.
+    if info.right - info.left >= icon_size {
+        draw_ui_icon(hdc, icon_font, RECT { right: info.left + icon_size, ..info }, info_icon, info_color);
+        info.left += icon_size + toolbar_icon_gap(&status_info, state.window_dpi);
+    }
     DrawTextW(hdc,w_left.as_ptr(),w_left.len() as i32,&mut info,0x20|0x4|0x8000|0x800);
     for (index,control) in state.status_controls.iter().enumerate() {
-        SetTextColor(hdc,if index<5 {0x0080D8FF} else {0x00E6E6E6});
+        let color = if index < 5 { state.theme.color(0x00804000, 0x0080D8FF) } else { state.theme.color(0x00222222, 0x00E6E6E6) };
+        SetTextColor(hdc, color);
         let text:Vec<u16>=control.label.encode_utf16().collect();let mut size:SIZE=zeroed();
         GetTextExtentPoint32W(hdc,text.as_ptr(),text.len() as i32,&mut size);
         let r=&control.rect;
-        TextOutW(hdc,r.left+(r.right-r.left-size.cx)/2,top_y+r.top+(r.bottom-r.top-size.cy)/2,text.as_ptr(),text.len() as i32);
+        let icon = status_control_icon(control.id);
+        let icon_width = icon.map_or(0, |_| icon_size + toolbar_icon_gap(&control.label, state.window_dpi));
+        let left = r.left + (r.right - r.left - size.cx - icon_width) / 2;
+        if let Some(glyph) = icon {
+            let bounds = RECT { left, right: left + icon_size, top: top_y + r.top, bottom: top_y + r.bottom };
+            draw_ui_icon(hdc, icon_font, bounds, glyph, color);
+        }
+        if !text.is_empty() {
+            TextOutW(hdc, left + icon_width, top_y + r.top + (r.bottom-r.top-size.cy)/2, text.as_ptr(), text.len() as i32);
+        }
     }
 
+    DeleteObject(icon_font);
     SelectObject(hdc, old_font);
 }
 
@@ -2962,14 +3330,6 @@ unsafe fn draw_page_overlays_and_guides(hdc: *mut c_void, page_x: i32, page_y: i
     let pw = state.bmp_width;
     let ph = state.bmp_height;
 
-    if let Some(ref wm) = state.watermark_text {
-        SetTextColor(hdc, 0x009090D0);
-        let w_wm: Vec<u16> = format!("=== [ {} ] ===", wm).encode_utf16().collect();
-        for step in [-ph / 4, 0, ph / 4] {
-            TextOutW(hdc, page_x + pw / 2 - 70, page_y + ph / 2 + step, w_wm.as_ptr(), w_wm.len() as i32);
-        }
-    }
-
     if state.show_annotations {
         for ov in state.overlays.iter().filter(|o| o.page_index == state.current_page) {
             let x1 = page_x + (ov.x1 * pw as f64) as i32;
@@ -2978,15 +3338,7 @@ unsafe fn draw_page_overlays_and_guides(hdc: *mut c_void, page_x: i32, page_y: i
             let y2 = page_y + (ov.y2 * ph as f64) as i32;
 
             match ov.kind {
-                OverlayKind::Highlight | OverlayKind::AreaHighlight => {
-                    let pen = CreatePen(PS_SOLID, 2, 0x0000D8FF);
-                    let old_p = SelectObject(hdc, pen as _);
-                    let old_b = SelectObject(hdc, GetStockObject(5));
-                    Rectangle(hdc, x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2));
-                    SelectObject(hdc, old_b);
-                    SelectObject(hdc, old_p);
-                    DeleteObject(pen as _);
-                }
+                OverlayKind::Highlight | OverlayKind::AreaHighlight => {},
                 OverlayKind::Underline => {
                     let pen = CreatePen(PS_SOLID, 2, 0x0000AA00);
                     let old_p = SelectObject(hdc, pen as _);
@@ -3021,19 +3373,7 @@ unsafe fn draw_page_overlays_and_guides(hdc: *mut c_void, page_x: i32, page_y: i
                     SelectObject(hdc, old_p);
                     DeleteObject(pen as _);
                 }
-                OverlayKind::Pencil => {
-                    if ov.points.len() >= 2 {
-                        let pen = CreatePen(PS_SOLID, 2, 0x00AA00AA);
-                        let old_p = SelectObject(hdc, pen as _);
-                        let p0 = ov.points[0];
-                        MoveToEx(hdc, page_x + (p0.0 * pw as f64) as i32, page_y + (p0.1 * ph as f64) as i32, null_mut());
-                        for pt in &ov.points[1..] {
-                            LineTo(hdc, page_x + (pt.0 * pw as f64) as i32, page_y + (pt.1 * ph as f64) as i32);
-                        }
-                        SelectObject(hdc, old_p);
-                        DeleteObject(pen as _);
-                    }
-                }
+                OverlayKind::Pencil | OverlayKind::FreehandHighlight => {},
                 OverlayKind::StampApproved | OverlayKind::StampDraft | OverlayKind::Note => {
                     let rc = RECT { left: x1, top: y1, right: x1 + 150, bottom: y1 + 32 };
                     let color = if ov.kind == OverlayKind::StampApproved { 0x00228822 } else if ov.kind == OverlayKind::StampDraft { 0x00AA4400 } else { 0x0088FFFF };
@@ -3199,9 +3539,11 @@ unsafe fn build_main_menu_bar() -> *mut c_void {
     add_item(m_annot, IDM_ANNOT_TEXT_SELECT, "텍스트 선택 도구 (드래그 선택 및 우클릭 메뉴)");
     add_sep(m_annot);
     add_item(m_annot, IDM_ANNOT_HIGHLIGHT, "강조 (형광펜 드래그)");
+    add_item(m_annot, IDM_ANNOT_HIGHLIGHT_OPTIONS, "강조 색 및 두께");
     add_item(m_annot, IDM_ANNOT_UNDERLINE, "밑줄 표시 (드래그)\tCtrl+U");
     add_item(m_annot, IDM_ANNOT_STRIKEOUT, "취소선 표시 (드래그)\tCtrl+Q");
     add_item(m_annot, IDM_ANNOT_PENCIL, "연필 (자유 곡선 그리기)");
+    add_item(m_annot, IDM_ANNOT_PENCIL_OPTIONS, "연필 색 및 두께");
     add_item(m_annot, IDM_ANNOT_ERASER, "지우개 (클릭하여 주석 삭제)");
     add_sep(m_annot);
     add_item(m_annot, IDM_SIGN_UPLOAD_IMAGE, "서명/인장 이미지 업로드 및 크기 조절 날인 (.png/.jpg/.bmp)...");
@@ -3224,11 +3566,15 @@ unsafe fn build_main_menu_bar() -> *mut c_void {
     let m_view = CreatePopupMenu();
     add_item(m_view, IDM_VIEW_ZOOM_IN, "확대(&I)\t+");
     add_item(m_view, IDM_VIEW_ZOOM_OUT, "축소(&O)\t-");
-    add_item(m_view, IDM_VIEW_FIT_WIDTH, "너비 맞추기 (Fit-to-Width)\tW");
+    add_item(m_view, IDM_VIEW_ACTUAL_SIZE, "기준 배율 100%");
+    add_item(m_view, IDM_VIEW_FIT_WIDTH, "가로맞춤\tW");
+    add_item(m_view, IDM_VIEW_FIT_HEIGHT, "세로맞춤");
     add_item(m_view, IDM_VIEW_SPREAD, "두 페이지 양면 보기 (2p)\tD");
     add_item(m_view, IDM_VIEW_ROTATE_CW, "시계 방향 회전 (90°)\tR");
     add_sep(m_view);
-    add_item(m_view, IDM_VIEW_THUMBNAILS, "좌측 패널: 페이지 썸네일 미리보기 탭");
+    add_item(m_view, IDM_VIEW_THUMBNAILS, "페이지 패널");
+    add_item(m_view, IDM_VIEW_BOOKMARKS, "책갈피 패널");
+    add_item(m_view, IDM_VIEW_ANNOTATIONS, "주석 패널");
     add_item(m_view, IDM_VIEW_FULLSCREEN, "전체 화면\tF11");
     add_sub(hmenu, m_view, "보기(&V)");
 
@@ -3290,21 +3636,21 @@ fn update_window_title(hwnd: HWND, state: &AppState) {
             state.file_name,
             state.current_page + 1,
             state.page_count,
-            state.zoom * 100.0
+            state.displayed_zoom * 100.0
         );
         match state.input_mode {
-            InputMode::GotoPage => format!("{} | 📄 페이지 이동 (1~{}): {}_ [Enter:이동]", base, state.page_count, state.goto_input),
+            InputMode::GotoPage => format!("{} | 페이지 이동 (1~{}): {}_ [Enter:이동]", base, state.page_count, state.goto_input),
             InputMode::PageOperation(action) => format!("{} | {}: {}_ [Enter:적용, ESC:취소]",base,
                 if action==IDM_ORG_REORDER {"전체 페이지 순서 (예: 3,1,2)"} else {"페이지 범위 (예: 1-3,5)"},state.goto_input),
-            InputMode::AddTextPrompt => format!("{} | ✏️ 추가할 텍스트 입력: \"{}_\" [Enter:삽입]", base, state.text_prompt_buf),
-            InputMode::CustomWatermarkPrompt => format!("{} | 💧 워터마크 입력: \"{}_\" [Enter:적용]", base, state.text_prompt_buf),
-            InputMode::CreateSealPrompt => format!("{} | 💮 도장/인장에 새길 이름 입력: \"{}_\" [Enter:생성, ESC:취소]", base, state.text_prompt_buf),
+            InputMode::AddTextPrompt => format!("{} | 추가할 텍스트 입력: \"{}_\" [Enter:삽입]", base, state.text_prompt_buf),
+            InputMode::CustomWatermarkPrompt => format!("{} | 워터마크 입력: \"{}_\" [Enter:적용]", base, state.text_prompt_buf),
+            InputMode::CreateSealPrompt => format!("{} | 도장/인장에 새길 이름 입력: \"{}_\" [Enter:생성, ESC:취소]", base, state.text_prompt_buf),
             InputMode::EditFormField(idx) => {
                 let cur_val = state.overlays.get(idx).map(|o| o.label.as_str()).unwrap_or("");
-                format!("{} | 📝 양식 필드 타이핑: \"{}_\" [Enter:확정, Tab:다음필드, ESC:종료]", base, cur_val)
+                format!("{} | 양식 필드 타이핑: \"{}_\" [Enter:확정, Tab:다음필드, ESC:종료]", base, cur_val)
             }
-            InputMode::SearchRedactPrompt => format!("{} | ⬛ 일괄 교정할 단어 입력: \"{}_\" [Enter:적용]", base, state.search_query),
-            InputMode::Search => format!("{} | 🔍 전체검색: \"{}_\" [Enter:확정, F3:다음]", base, state.search_query),
+            InputMode::SearchRedactPrompt => format!("{} | 일괄 교정할 단어 입력: \"{}_\" [Enter:적용]", base, state.search_query),
+            InputMode::Search => format!("{} | 전체검색: \"{}_\" [Enter:확정, F3:다음]", base, state.search_query),
             InputMode::Normal => {
                 if let Some(ref msg) = state.status_msg {
                     format!("{} - [{}]", base, msg)
@@ -3436,6 +3782,13 @@ unsafe fn copy_current_view_bitmap_to_clipboard(hwnd: HWND, state: &AppState) ->
     }
 }
 
+/// Redaction cannot be undone once the file is closed.
+unsafe fn confirm_redaction(hwnd: HWND, state: &AppState) -> bool {
+    if !state.has_redactions() { return true; }
+    let text = to_wstring("마스킹이 있는 페이지는 저장할 때 이미지로 바뀌며, 가린 내용은 저장한 파일에서 복구할 수 없습니다.\n해당 페이지의 글자는 검색·선택할 수 없게 됩니다.\n\n문서 속성, 책갈피 제목, 첨부 파일에 있는 같은 내용은 지우지 않습니다.\n\n저장하시겠습니까?");
+    MessageBoxW(hwnd, text.as_ptr(), to_wstring("DaPDF - 마스킹 저장 확인").as_ptr(), 4 | 0x30) == 6
+}
+
 unsafe fn handle_menu_command(hwnd: HWND, cmd_id: u16, state: &mut AppState) {
     if matches!(cmd_id, IDM_FILE_NEW_BLANK | IDM_FILE_FROM_CLIPBOARD | IDM_FILE_OPEN) && !state.confirm_unsaved(hwnd) { return; }
     let native_edit = matches!(cmd_id, IDM_ORG_INSERT_BLANK | IDM_ORG_INSERT_PDF | IDM_ORG_DELETE_PAGE |
@@ -3472,6 +3825,7 @@ unsafe fn handle_menu_command(hwnd: HWND, cmd_id: u16, state: &mut AppState) {
             }
         }
         IDM_FILE_SAVE => {
+            if state.current_path.is_some() && !confirm_redaction(hwnd, state) { return; }
             if let Some(existing) = state.current_path.clone() {
                 state.status_msg = Some(match state.save_pdf_to_path(&existing, None) {
                     Ok(()) => format!("저장 완료: {}", existing),
@@ -3483,6 +3837,7 @@ unsafe fn handle_menu_command(hwnd: HWND, cmd_id: u16, state: &mut AppState) {
             }
         }
         IDM_FILE_SAVE_AS | IDM_FILE_SAVE_V14 | IDM_FILE_SAVE_V17 => {
+            if !confirm_redaction(hwnd, state) { return; }
             if let Some(save_path) = save_custom_dialog(hwnd, &state.file_name, "PDF 문서 (*.pdf)\0*.pdf\0\0", "pdf") {
                 let version = match cmd_id {
                     IDM_FILE_SAVE_V14 => Some(14),
@@ -3528,14 +3883,19 @@ unsafe fn handle_menu_command(hwnd: HWND, cmd_id: u16, state: &mut AppState) {
             state.refresh_view(hwnd, false);
         }
         IDM_EDIT_WM_CONFIDENTIAL => {
+            state.watermark_settings = watermark::Settings::default();
+            state.pixels.clear();
             state.watermark_text = Some("CONFIDENTIAL / 기밀".to_string());
             state.refresh_view(hwnd, false);
         }
         IDM_EDIT_WM_CUSTOM => {
-            match watermark_dialog::show(hwnd, state.watermark_text.as_deref().unwrap_or("")) {
-                Ok(Some(text)) => {
+            match watermark_dialog::show(hwnd, state.doc, state.current_page, state.watermark_text.as_deref().unwrap_or(""), &state.watermark_settings) {
+                Ok(Some((text, settings))) => {
+                    if !state.record_edit() { return; }
+                    state.watermark_settings = settings;
                     state.watermark_text = Some(text);
                     state.input_mode = InputMode::Normal;
+                    state.pixels.clear();
                     state.status_msg = Some("사용자 지정 워터마크 적용 완료".into());
                 }
                 Ok(None) => {},
@@ -3545,6 +3905,7 @@ unsafe fn handle_menu_command(hwnd: HWND, cmd_id: u16, state: &mut AppState) {
         }
         IDM_EDIT_WM_CLEAR => {
             state.watermark_text = None;
+            state.pixels.clear();
             state.refresh_view(hwnd, false);
         }
         IDM_EDIT_BG_CREAM => {
@@ -3567,7 +3928,29 @@ unsafe fn handle_menu_command(hwnd: HWND, cmd_id: u16, state: &mut AppState) {
             state.status_msg = Some("텍스트 선택 도구: 드래그 후 우클릭 메뉴 또는 Ctrl+C를 누르세요".to_string());
             state.refresh_view(hwnd, false);
         }
-        IDM_ANNOT_HIGHLIGHT => { state.active_tool = ActiveTool::Highlight; state.refresh_view(hwnd, false); }
+        IDM_ANNOT_HIGHLIGHT => {
+            state.active_tool = ActiveTool::Highlight;
+            state.text_selection = None;
+            state.refresh_view(hwnd, false);
+        }
+        IDM_ANNOT_HIGHLIGHT_OPTIONS | IDM_ANNOT_PENCIL_OPTIONS => {
+            let anchor = state.toolbar_rects.iter().zip(TOOLBAR_BUTTONS)
+                .find(|(_, button)| button.id == cmd_id)
+                .map(|(rect, _)| *rect)
+                .unwrap_or(RECT { left: 0, top: 0, right: 0, bottom: state.top_bar_offset() });
+            if cmd_id == IDM_ANNOT_HIGHLIGHT_OPTIONS {
+                let (style, text_only) = pencil::choose(hwnd, anchor, state.highlight_settings.style,
+                    state.theme, state.window_dpi, Some(state.highlight_settings.text_only));
+                state.highlight_settings.style = style;
+                state.highlight_settings.text_only = text_only.unwrap_or(true);
+                state.active_tool = ActiveTool::Highlight;
+            } else {
+                state.pencil_style = pencil::choose(hwnd, anchor, state.pencil_style, state.theme, state.window_dpi, None).0;
+                state.active_tool = ActiveTool::Pencil;
+            }
+            state.text_selection = None;
+            state.refresh_view(hwnd, false);
+        }
         IDM_ANNOT_UNDERLINE => { state.active_tool = ActiveTool::Underline; state.refresh_view(hwnd, false); }
         IDM_ANNOT_STRIKEOUT => { state.active_tool = ActiveTool::Strikeout; state.refresh_view(hwnd, false); }
         IDM_ANNOT_PENCIL => { state.active_tool = ActiveTool::Pencil; state.refresh_view(hwnd, false); }
@@ -3622,18 +4005,20 @@ unsafe fn handle_menu_command(hwnd: HWND, cmd_id: u16, state: &mut AppState) {
 
         IDM_VIEW_ZOOM_IN => state.change_zoom(1.15, hwnd),
         IDM_VIEW_ZOOM_OUT => state.change_zoom(1.0 / 1.15, hwnd),
-        IDM_VIEW_ACTUAL_SIZE => { state.zoom = 1.0; state.fit_width = false; state.refresh_view(hwnd, true); }
-        IDM_VIEW_FIT_WIDTH => state.toggle_fit_width(hwnd),
-        IDM_VIEW_SPREAD => state.toggle_spread_mode(hwnd),
-        IDM_VIEW_ROTATE_CW => state.rotate_page(true, hwnd),
-        IDM_VIEW_BOOKMARKS => {
-            // The outline panel is disabled; thumbnails are the default navigation.
-        }
-        IDM_VIEW_THUMBNAILS => {
-            if state.show_sidebar && state.sidebar_tab == SidebarTab::Thumbnails { state.show_sidebar = false; }
-            else { state.show_sidebar = true; state.sidebar_tab = SidebarTab::Thumbnails; }
+        IDM_VIEW_ACTUAL_SIZE => {
+            state.zoom = 1.0;
+            state.fit_mode = FitMode::None;
+            state.pan_x = 0;
+            state.pending_align_top = true;
             state.refresh_view(hwnd, true);
         }
+        IDM_VIEW_FIT_WIDTH => state.toggle_fit(FitMode::Width, hwnd),
+        IDM_VIEW_FIT_HEIGHT => state.toggle_fit(FitMode::Height, hwnd),
+        IDM_VIEW_SPREAD => state.toggle_spread_mode(hwnd),
+        IDM_VIEW_ROTATE_CW => state.rotate_page(true, hwnd),
+        IDM_VIEW_BOOKMARKS => state.toggle_sidebar(SidebarTab::Bookmarks, hwnd),
+        IDM_VIEW_THUMBNAILS => state.toggle_sidebar(SidebarTab::Thumbnails, hwnd),
+        IDM_VIEW_ANNOTATIONS => state.toggle_sidebar(SidebarTab::Annotations, hwnd),
         IDM_VIEW_AUTO_BOOKMARK => {},
         IDM_VIEW_FULLSCREEN => state.toggle_fullscreen(hwnd),
 
@@ -3645,10 +4030,7 @@ unsafe fn handle_menu_command(hwnd: HWND, cmd_id: u16, state: &mut AppState) {
 
         IDM_TOOL_SEARCH => {
             if !state.doc.is_null() {
-                state.input_mode = InputMode::Search;
-                state.show_sidebar = true;
-                state.sidebar_tab = SidebarTab::Search;
-                state.refresh_view(hwnd, true);
+                state.set_sidebar(Some(SidebarTab::Search), hwnd);
             }
         }
         IDM_TOOL_GOTO => {
@@ -3660,7 +4042,7 @@ unsafe fn handle_menu_command(hwnd: HWND, cmd_id: u16, state: &mut AppState) {
         }
         IDM_TOOL_MERGE_PDF => state.merge_external_pdf(hwnd, true),
         IDM_TOOL_COMPARE_PDF => state.compare_with_other_pdf(hwnd),
-        IDM_TOOL_FLATTEN => state.flatten_current_page(hwnd),
+        IDM_TOOL_FLATTEN => { if confirm_redaction(hwnd, state) { state.flatten_current_page(hwnd); } }
         IDM_TOOL_DETECT_TABLES => state.detect_and_copy_tables(hwnd),
         IDM_TOOL_SCREENSHOT => {
             if copy_current_view_bitmap_to_clipboard(hwnd, state) {
@@ -3759,7 +4141,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
     match msg {
         windows_sys::Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED => {
-            if !state_ptr.is_null() { (&mut *state_ptr).resizing_sidebar = false; }
+            if !state_ptr.is_null() {
+                let state = &mut *state_ptr;
+                state.resizing_sidebar = false;
+                if state.is_dragging && (state.active_tool == ActiveTool::Highlight || state.pencil_trace.is_some()) {
+                    state.is_dragging = false;
+                    state.pencil_trace = None;
+                    state.text_selection = None;
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
             0
         }
         windows_sys::Win32::UI::WindowsAndMessaging::WM_SETFOCUS |
@@ -3777,11 +4168,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let state = &mut *state_ptr;
                 if state.show_sidebar && state.sidebar_tab == SidebarTab::Search && state.input_mode == InputMode::Search {
                     state.search_caret_visible = !state.search_caret_visible;
-                    let rect = RECT { left: 0, top: state.top_bar_offset(), right: state.sidebar_width, bottom: state.top_bar_offset() + SIDEBAR_TAB_HEIGHT + 56 };
+                    let rect = RECT { left: 0, top: state.top_bar_offset(), right: state.sidebar_offset(), bottom: state.top_bar_offset() + SIDEBAR_TAB_HEIGHT + 56 };
                     InvalidateRect(hwnd, &rect, 0);
                 }
             }
             0
+        }
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            if !state_ptr.is_null() {
+                (&mut *state_ptr).apply_windows_theme(hwnd);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_ERASEBKGND => 1,
 
@@ -3791,7 +4188,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if (lparam & 0xFFFF) as u16 == 1 {
                     let mut point: POINT = zeroed();
                     GetCursorPos(&mut point); ScreenToClient(hwnd, &mut point);
-                    if state.show_sidebar && !state.is_fullscreen && (point.x - state.sidebar_width).abs() <= 5 && point.y >= state.top_bar_offset() {
+                    let mut rc: RECT = zeroed();
+                    GetClientRect(hwnd, &mut rc);
+                    if state.show_sidebar && (point.x - state.sidebar_offset()).abs() <= 5
+                        && (state.top_bar_offset()..rc.bottom - state.bottom_bar_offset()).contains(&point.y) {
                         SetCursor(LoadCursorW(null_mut(), windows_sys::Win32::UI::WindowsAndMessaging::IDC_SIZEWE));
                         return 1;
                     }
@@ -3815,15 +4215,32 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             0
         }
 
+        WM_DISPLAYCHANGE => {
+            if !state_ptr.is_null() {
+                let state = &mut *state_ptr;
+                state.primary_screen_height = GetSystemMetrics(SM_CYSCREEN);
+                state.refresh_view(hwnd, false);
+            }
+            0
+        }
+
+        WM_DPICHANGED => {
+            if !state_ptr.is_null() {
+                (&mut *state_ptr).refresh_view(hwnd, false);
+            }
+            0
+        }
+
         WM_SIZE => {
             if !state_ptr.is_null() {
                 let state = &mut *state_ptr;
                 state.update_toolbar_layout(hwnd);
                 let width = (lparam & 0xFFFF) as i16 as i32;
                 let height = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-                state.sidebar_width = state.sidebar_width.min((width - 160).max(200));
+                state.sidebar_width = state.sidebar_width.min((width - state.sidebar_rail_width() - 160).max(200));
                 state.pixels.clear();
                 state.render_current_page(width, height);
+                update_window_title(hwnd, state);
                 InvalidateRect(hwnd, null(), 0);
             }
             0
@@ -3866,21 +4283,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     if cmd == IDM_CTX_COPY as i32 {
                         state.copy_text_to_clipboard(hwnd);
                     } else if cmd == IDM_CTX_HIGHLIGHT as i32 {
-                        if let Some(ref sel) = state.text_selection.clone() {
-                            for r in &sel.rects {
-                                state.overlays.push(UserOverlay {
-                                    page_index: sel.page_index,
-                                    kind: OverlayKind::Highlight,
-                                    x1: (r.left / state.cur_page_w_pt).clamp(0.0, 1.0),
-                                    y1: (1.0 - r.top / state.cur_page_h_pt).clamp(0.0, 1.0),
-                                    x2: (r.right / state.cur_page_w_pt).clamp(0.0, 1.0),
-                                    y2: (1.0 - r.bottom / state.cur_page_h_pt).clamp(0.0, 1.0),
-                                    points: Vec::new(),
-                                    label: String::new(),
-                                    checked: false,
-                                });
+                        if let Some(selection) = state.text_selection.clone() {
+                            if state.highlight_selection(&selection, false) {
+                                state.text_selection = None;
                             }
-                            state.status_msg = Some("선택 영역에 형광펜 강조 주석이 추가되었습니다".to_string());
                             state.refresh_view(hwnd, false);
                         }
                     } else if cmd == IDM_CTX_SEARCH as i32 {
@@ -3908,7 +4314,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let mut rc: RECT = zeroed();
                 GetClientRect(hwnd, &mut rc);
                 let client_h = rc.bottom - rc.top;
-                if state.show_sidebar && !state.is_fullscreen && (click_x - state.sidebar_width).abs() <= 5
+                if state.show_sidebar && (click_x - state.sidebar_offset()).abs() <= 5
                     && click_y >= state.top_bar_offset() && click_y < client_h - state.bottom_bar_offset() {
                     state.resizing_sidebar = true;
                     SetCapture(hwnd);
@@ -3929,20 +4335,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
 
                 let top_off = state.top_bar_offset();
-                if state.show_sidebar && click_x < state.sidebar_width {
-                    if click_y >= top_off && click_y < top_off + SIDEBAR_TAB_HEIGHT {
+                let rail_width = state.sidebar_rail_width();
+                if (0..rail_width).contains(&click_x) && click_y >= top_off {
+                    let slot = ((click_y - top_off) / state.sidebar_rail_row_height()) as usize;
+                    if let Some(&(tab, _, _)) = SIDEBAR_TABS.get(slot) {
+                        state.toggle_sidebar(tab, hwnd);
+                    }
+                    return 0;
+                }
+                if state.show_sidebar && click_x < state.sidebar_offset() && click_y >= top_off {
+                    let click_x = click_x - rail_width;
+                    if click_y < top_off + SIDEBAR_TAB_HEIGHT {
                         if click_x >= state.sidebar_width - 34 {
-                            state.show_sidebar = false;
-                            if state.input_mode == InputMode::Search { state.input_mode = InputMode::Normal; }
-                            state.refresh_view(hwnd, true);
-                        } else if click_x < 123 {
-                            state.sidebar_tab = SidebarTab::Thumbnails;
-                            state.input_mode = InputMode::Normal;
-                            InvalidateRect(hwnd, null(), 0);
-                        } else {
-                            state.sidebar_tab = SidebarTab::Search;
-                            state.input_mode = InputMode::Search;
-                            InvalidateRect(hwnd, null(), 0);
+                            state.set_sidebar(None, hwnd);
                         }
                         return 0;
                     }
@@ -3951,7 +4356,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         match state.sidebar_tab {
                             SidebarTab::Search => {
                                 let y = click_y - content_top;
-                                if (12..48).contains(&y) {
+                                if (12..48).contains(&y) && !state.doc.is_null() {
                                     state.input_mode = InputMode::Search;
                                     state.search_caret_visible = true;
                                     state.refresh_view(hwnd, false);
@@ -3967,6 +4372,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                                     }
                                 }
                             }
+                            SidebarTab::Annotations => {
+                                let row = ((click_y - content_top) / BOOKMARK_ROW_HEIGHT) as usize;
+                                let page = state.annotation_rows().nth(state.annotation_scroll + row).map(|(page, _)| page);
+                                if let Some(page) = page {
+                                    state.go_to_page(page, hwnd);
+                                }
+                            }
                             SidebarTab::Thumbnails => {
                                 let slot = ((click_y - content_top) / state.thumbnail_row_height()) as usize;
                                 let target_page = (state.thumb_scroll + slot) as i32;
@@ -3979,12 +4391,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     return 0;
                 }
 
-                if state.active_tool != ActiveTool::TextSelect && !state.record_edit() { return 0; }
-                if state.active_tool == ActiveTool::TextSelect {
+                if matches!(state.active_tool, ActiveTool::TextSelect | ActiveTool::Highlight) {
+                    if click_x < state.sidebar_offset() { return 0; }
                     if let Some((page_idx, char_idx)) = state.get_char_index_at_client_pos(click_x, click_y) {
                         state.text_selection = state.build_text_selection(page_idx, char_idx, char_idx);
                     } else {
                         state.text_selection = None;
+                    }
+                    if state.active_tool == ActiveTool::Highlight && state.text_selection.is_none() {
+                        if state.highlight_settings.text_only || !state.begin_stroke(click_x, click_y,
+                            OverlayKind::FreehandHighlight, state.highlight_settings.style) { return 0; }
                     }
                     state.is_dragging = true;
                     state.mouse_down_x = click_x;
@@ -3994,6 +4410,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     return 0;
                 }
 
+                if state.active_tool == ActiveTool::Pencil {
+                    if click_x >= state.sidebar_offset() && state.begin_stroke(click_x, click_y, OverlayKind::Pencil, state.pencil_style) {
+                        state.text_selection = None;
+                        state.is_dragging = true;
+                        SetCapture(hwnd);
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    return 0;
+                }
+                if !state.record_edit() { return 0; }
                 if state.bmp_width > 0 && state.bmp_height > 0 {
                     let nx = (click_x - state.last_draw_x) as f64 / state.bmp_width as f64;
                     let ny = (click_y - state.last_draw_y) as f64 / state.bmp_height as f64;
@@ -4096,12 +4522,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 state.drag_start_y = click_y;
                 state.drag_cur_x = click_x;
                 state.drag_cur_y = click_y;
-                if state.active_tool == ActiveTool::Pencil && state.bmp_width > 0 {
-                    state.pencil_trace.clear();
-                    let nx = ((click_x - state.last_draw_x) as f64 / state.bmp_width as f64).clamp(0.0, 1.0);
-                    let ny = ((click_y - state.last_draw_y) as f64 / state.bmp_height as f64).clamp(0.0, 1.0);
-                    state.pencil_trace.push((nx, ny));
-                }
                 SetCapture(hwnd);
             }
             0
@@ -4114,7 +4534,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let cur_y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
                 if state.resizing_sidebar {
                     let mut rect: RECT = zeroed(); GetClientRect(hwnd, &mut rect);
-                    state.sidebar_width = cur_x.clamp(200, (rect.right - 160).max(200));
+                    let rail_width = state.sidebar_rail_width();
+                    state.sidebar_width = (cur_x - rail_width).clamp(200, (rect.right - rail_width - 160).max(200));
                     state.refresh_view(hwnd, true);
                     return 0;
                 }
@@ -4171,15 +4592,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         }
                         return 0;
                     }
-                    if state.active_tool == ActiveTool::TextSelect {
-                        if let Some(ref existing) = state.text_selection.clone() {
-                            if let Some((page_idx, cur_char)) = state.get_char_index_at_client_pos(cur_x, cur_y) {
-                                if page_idx == existing.page_index {
-                                    state.text_selection = state.build_text_selection(page_idx, existing.anchor_char, cur_char);
-                                    InvalidateRect(hwnd, null(), 0);
-                                }
-                            }
-                        }
+                    if state.pencil_trace.is_some() {
+                        state.extend_pencil(cur_x, cur_y);
+                        InvalidateRect(hwnd, null(), 0);
+                        return 0;
+                    }
+                    if matches!(state.active_tool, ActiveTool::TextSelect | ActiveTool::Highlight) {
+                        state.update_text_drag(cur_x, cur_y);
+                        InvalidateRect(hwnd, null(), 0);
                         return 0;
                     }
                     if state.active_tool == ActiveTool::Pan {
@@ -4187,10 +4607,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         state.pan_y += cur_y - state.drag_start_y;
                         state.drag_start_x = cur_x;
                         state.drag_start_y = cur_y;
-                    } else if state.active_tool == ActiveTool::Pencil && state.bmp_width > 0 {
-                        let nx = ((cur_x - state.last_draw_x) as f64 / state.bmp_width as f64).clamp(0.0, 1.0);
-                        let ny = ((cur_y - state.last_draw_y) as f64 / state.bmp_height as f64).clamp(0.0, 1.0);
-                        state.pencil_trace.push((nx, ny));
                     } else {
                         state.drag_cur_x = cur_x;
                         state.drag_cur_y = cur_y;
@@ -4220,6 +4636,26 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         state.is_resizing_overlay = false;
                         state.is_moving_overlay = false;
                         InvalidateRect(hwnd, null(), 0);
+                        return 0;
+                    }
+                    if state.pencil_trace.is_some() {
+                        state.extend_pencil(end_x, end_y);
+                        if let Some(stroke) = state.pencil_trace.take() {
+                            if stroke.points.len() >= 2 && state.record_edit() {
+                                state.overlays.push(stroke);
+                            }
+                        }
+                        state.refresh_view(hwnd, false);
+                        return 0;
+                    }
+                    if state.active_tool == ActiveTool::Highlight {
+                        state.update_text_drag(end_x, end_y);
+                        if let Some(selection) = state.text_selection.take() {
+                            if (end_x - state.mouse_down_x).abs().max((end_y - state.mouse_down_y).abs()) > 2 {
+                                state.highlight_selection(&selection, true);
+                            }
+                        }
+                        state.refresh_view(hwnd, false);
                         return 0;
                     }
                     if state.active_tool == ActiveTool::TextSelect {
@@ -4266,26 +4702,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                                         points: Vec::new(),
                                         label: String::from("SIGNATURE"),
                                         checked: true,
+                                        highlight_color: highlight::LEGACY_COLOR,
+                                        pencil_style: pencil::Style::default(),
                                     });
                                     state.active_tool = ActiveTool::Pan;
                                     state.status_msg = Some("서명/인장 날인 완료! (드래그로 이동, 우측 하단 ■ 핸들로 크기 조절)".to_string());
                                 }
                             }
-                            ActiveTool::Pencil => {
-                                if state.pencil_trace.len() >= 2 {
-                                    state.overlays.push(UserOverlay {
-                                        page_index: state.current_page,
-                                        kind: OverlayKind::Pencil,
-                                        x1, y1, x2, y2,
-                                        points: state.pencil_trace.clone(),
-                                        label: String::new(),
-                                        checked: false,
-                                    });
-                                }
-                            }
                             _ => {
                                 let (kind, label) = match state.active_tool {
-                                    ActiveTool::Highlight => (OverlayKind::Highlight, ""),
                                     ActiveTool::Underline => (OverlayKind::Underline, ""),
                                     ActiveTool::Strikeout => (OverlayKind::Strikeout, ""),
                                     ActiveTool::RedactBox => (OverlayKind::Redaction, "REDACTED"),
@@ -4303,6 +4728,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                                     points: Vec::new(),
                                     label: label.to_string(),
                                     checked: false,
+                                    highlight_color: highlight::LEGACY_COLOR,
+                                    pencil_style: pencil::Style::default(),
                                 });
                                 if matches!(state.active_tool, ActiveTool::FormTextField | ActiveTool::FormDate) {
                                     let new_idx = state.overlays.len() - 1;
@@ -4326,8 +4753,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let ctrl_pressed = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
                 let mut pt = POINT { x: (lparam & 0xFFFF) as i16 as i32, y: ((lparam >> 16) & 0xFFFF) as i16 as i32 };
                 ScreenToClient(hwnd, &mut pt);
+                let mut rc: RECT = zeroed();
+                GetClientRect(hwnd, &mut rc);
 
-                if !ctrl_pressed && state.show_sidebar && pt.x >= 0 && pt.x < state.sidebar_width {
+                if !ctrl_pressed && state.show_sidebar && (state.sidebar_rail_width()..state.sidebar_offset()).contains(&pt.x)
+                    && (state.top_bar_offset()..rc.bottom - state.bottom_bar_offset()).contains(&pt.y) {
                     state.scroll_sidebar(delta, hwnd);
                     return 0;
                 }
@@ -4538,7 +4968,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         if ctrl_pressed { handle_menu_command(hwnd, IDM_FILE_SAVE, state); }
                         else { state.save_current_page_image(hwnd); }
                     }
-                    0x57 => state.toggle_fit_width(hwnd),
+                    0x57 => state.toggle_fit(FitMode::Width, hwnd),
                     0x44 => state.toggle_spread_mode(hwnd),
                     0x49 => state.show_metadata_dialog(hwnd),
                     0x48 | VK_F1 => state.show_help_dialog(hwnd),
@@ -4601,7 +5031,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
             if !state_ptr.is_null() {
                 let state = &mut *state_ptr;
-                let bg_color = if state.dark_mode { 0x00141414 } else { state.theme_bg_color };
+                let bg_color = state.theme.canvas();
                 state.update_toolbar_layout(hwnd);
                 let bg_brush = CreateSolidBrush(bg_color);
                 FillRect(hdc, &rc, bg_brush);
@@ -4636,7 +5066,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         state.pixels.as_ptr() as *const c_void, &bmi, DIB_RGB_COLORS, SRCCOPY,
                     );
 
-                    if let Some(ref sel) = state.text_selection {
+                    highlight::draw(hdc, x, y, state);
+                    pencil::draw(hdc, x, y, state);
+                    if let Some(sel) = state.text_selection.as_ref().filter(|_| state.active_tool != ActiveTool::Highlight) {
                         let target_info = if sel.page_index == state.current_page {
                             Some((sel.page_index, state.p1_rect_in_bmp))
                         } else if let Some(p2_rc) = state.p2_rect_in_bmp {
@@ -4679,11 +5111,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     draw_page_overlays_and_guides(hdc as *mut c_void, x, y, client_w, client_h, state);
                 }
 
-                if state.show_sidebar {
-                    draw_left_sidebar_panel(hdc as *mut c_void, client_w, client_h, state);
-                }
+                draw_left_sidebar_panel(hdc as *mut c_void, client_w, client_h, state);
                 if !state.is_fullscreen {
-                    draw_top_toolbar(hdc as *mut c_void, client_w, state);
+                    draw_top_toolbar(hdc as *mut c_void, client_w, GetDpiForWindow(hwnd), state);
                     draw_bottom_status_bar(hdc as *mut c_void, client_w, client_h, state);
                 }
             }
@@ -4745,7 +5175,7 @@ fn main() {
             0,
             class_name.as_ptr(),
             to_wstring(&format!("DaPDF(v{}) Viewer", APP_VERSION)).as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            WS_OVERLAPPEDWINDOW,
             60,
             60,
             1480,
@@ -4766,6 +5196,7 @@ fn main() {
 
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut app_state as *mut _ as isize);
         windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(hwnd, 1, 500, None);
+        app_state.apply_windows_theme(hwnd);
         app_state.refresh_view(hwnd, true);
         ShowWindow(hwnd, SW_SHOW);
 
@@ -4781,4 +5212,3 @@ fn main() {
         FPDF_DestroyLibrary();
     }
 }
-

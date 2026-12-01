@@ -34,6 +34,7 @@ extern "C" {
     fn FPDFPage_GetAnnot(page: *mut c_void, index: c_int) -> *mut c_void;
     fn FPDFPage_CloseAnnot(annot: *mut c_void);
     fn FPDFPage_RemoveAnnot(page: *mut c_void, index: c_int) -> c_int;
+    fn FPDFAnnot_GetSubtype(annot: *mut c_void) -> c_int;
     fn FPDFAnnot_SetRect(annot: *mut c_void, rect: *const PdfRectF) -> c_int;
     fn FPDFAnnot_SetColor(annot: *mut c_void, kind: c_int, r: u32, g: u32, b: u32, a: u32) -> c_int;
     fn FPDFAnnot_SetBorder(annot: *mut c_void, horizontal: f32, vertical: f32, width: f32) -> c_int;
@@ -41,6 +42,7 @@ extern "C" {
     fn FPDFAnnot_AddInkStroke(annot: *mut c_void, points: *const PdfPointF, count: usize) -> c_int;
     fn FPDFAnnot_SetStringValue(annot: *mut c_void, key: *const c_char, value: *const u16) -> c_int;
     fn FPDFAnnot_GetStringValue(annot: *mut c_void, key: *const c_char, buffer: *mut u16, bytes: c_ulong) -> c_ulong;
+    fn FPDFAnnot_AppendObject(annot: *mut c_void, object: *mut c_void) -> c_int;
     fn FPDFAnnot_SetFlags(annot: *mut c_void, flags: c_int) -> c_int;
 }
 
@@ -69,7 +71,8 @@ fn subtype(kind: OverlayKind) -> Option<i32> {
         OverlayKind::Highlight | OverlayKind::AreaHighlight => Some(9),
         OverlayKind::Underline => Some(10),
         OverlayKind::Strikeout => Some(12),
-        OverlayKind::Pencil => Some(15),
+        OverlayKind::Pencil | OverlayKind::FreehandHighlight => Some(15),
+        OverlayKind::FormText | OverlayKind::FormCheck | OverlayKind::FormRadio | OverlayKind::FormDropdown => Some(13),
         _ => None,
     }
 }
@@ -77,38 +80,132 @@ fn subtype(kind: OverlayKind) -> Option<i32> {
 // A versioned private string preserves exact editing coordinates without an
 // external sidecar. Other PDF readers still see ordinary PDF annotations.
 fn encode(overlay: &UserOverlay) -> String {
+    let form = match overlay.kind {
+        OverlayKind::FormText => Some(10), OverlayKind::FormCheck => Some(11),
+        OverlayKind::FormRadio => Some(12), OverlayKind::FormDropdown => Some(13), _ => None,
+    };
+    if let Some(form) = form {
+        let label: String = overlay.label.bytes().map(|byte| format!("{byte:02x}")).collect();
+        return format!("4;{form};{};{};{};{};{};{label}", overlay.x1, overlay.y1, overlay.x2, overlay.y2, u8::from(overlay.checked));
+    }
     let kind = match overlay.kind {
         OverlayKind::Highlight => 0, OverlayKind::AreaHighlight => 1,
-        OverlayKind::Underline => 2, OverlayKind::Strikeout => 3, _ => 4,
+        OverlayKind::Underline => 2, OverlayKind::Strikeout => 3,
+        OverlayKind::FreehandHighlight => 5, _ => 4,
     };
     let mut values = vec!["1".into(), kind.to_string(), overlay.x1.to_string(), overlay.y1.to_string(), overlay.x2.to_string(), overlay.y2.to_string()];
+    if overlay.kind == OverlayKind::FreehandHighlight
+        || (overlay.kind == OverlayKind::Pencil && overlay.pencil_style != pencil::Style::default()) {
+        values[0] = "3".into();
+        values.push(format!("{:06x}", overlay.pencil_style.color));
+        values.push(overlay.pencil_style.half_points.to_string());
+    } else if overlay.highlight_color != highlight::LEGACY_COLOR {
+        values[0] = "2".into();
+        values.push(format!("{:06x}", overlay.highlight_color));
+    }
     for (x, y) in &overlay.points { values.push(x.to_string()); values.push(y.to_string()); }
     values.join(";")
 }
+fn decode_form(fields: &[&str], page: i32) -> Option<UserOverlay> {
+    let &[_, kind, x1, y1, x2, y2, checked, label] = fields else { return None };
+    let kind = match kind { "10" => OverlayKind::FormText, "11" => OverlayKind::FormCheck,
+        "12" => OverlayKind::FormRadio, "13" => OverlayKind::FormDropdown, _ => return None };
+    let mut n = [0.0f64; 4];
+    for (target, text) in n.iter_mut().zip([x1, y1, x2, y2]) {
+        *target = text.parse().ok()?;
+        if !(0.0..=1.0).contains(target) { return None; }
+    }
+    if !label.is_ascii() || label.len() % 2 != 0 { return None; }
+    let bytes: Vec<u8> = (0..label.len()).step_by(2).map(|i| u8::from_str_radix(&label[i..i + 2], 16).ok()).collect::<Option<_>>()?;
+    Some(UserOverlay { page_index: page, kind, x1: n[0], y1: n[1], x2: n[2], y2: n[3], points: Vec::new(),
+        label: String::from_utf8(bytes).ok()?, checked: checked == "1",
+        highlight_color: highlight::LEGACY_COLOR, pencil_style: pencil::Style::default() })
+}
 fn decode(value: &str, page: i32) -> Option<UserOverlay> {
     let fields: Vec<_> = value.split(';').collect();
-    if fields.len() < 6 || fields.len() > 200006 || fields[0] != "1" || fields.len() % 2 != 0 { return None; }
+    if fields[0] == "4" { return decode_form(&fields, page); }
+    let default_style = pencil::Style::default();
+    let (points_start, highlight_color, pencil_style) = match fields.first().copied()? {
+        "1" => (6, highlight::LEGACY_COLOR, default_style),
+        "2" => {
+            let color = u32::from_str_radix(fields.get(6)?, 16).ok()?;
+            if color > 0xFFFFFF { return None; }
+            (7, color, default_style)
+        }
+        "3" => {
+            if !matches!(fields.get(1), Some(&"4" | &"5")) { return None; }
+            let color = u32::from_str_radix(fields.get(6)?, 16).ok()?;
+            let width = fields.get(7)?.parse().ok()?;
+            (8, highlight::LEGACY_COLOR, pencil::Style::from_saved(color, width)?)
+        }
+        _ => return None,
+    };
+    if fields.len() < points_start || fields.len() > points_start + 200000 || (fields.len() - points_start) % 2 != 0 { return None; }
     let kind = match fields[1] { "0" => OverlayKind::Highlight, "1" => OverlayKind::AreaHighlight,
-        "2" => OverlayKind::Underline, "3" => OverlayKind::Strikeout, "4" => OverlayKind::Pencil, _ => return None };
-    let numbers: Vec<f64> = fields[2..].iter().map(|v| v.parse().ok()).collect::<Option<_>>()?;
+        "2" => OverlayKind::Underline, "3" => OverlayKind::Strikeout, "4" => OverlayKind::Pencil,
+        "5" if fields[0] == "3" => OverlayKind::FreehandHighlight, _ => return None };
+    let numbers: Vec<f64> = fields[2..6].iter().chain(&fields[points_start..]).map(|v| v.parse().ok()).collect::<Option<_>>()?;
     if numbers.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v)) { return None; }
     let points = numbers[4..].chunks_exact(2).map(|xy| (xy[0], xy[1])).collect();
-    Some(UserOverlay { page_index: page, kind, x1: numbers[0], y1: numbers[1], x2: numbers[2], y2: numbers[3], points, label: String::new(), checked: false })
+    Some(UserOverlay { page_index: page, kind, x1: numbers[0], y1: numbers[1], x2: numbers[2], y2: numbers[3], points, label: String::new(), checked: false, highlight_color, pencil_style })
 }
 
 pub(super) unsafe fn write_overlays(doc: *mut c_void, overlays: &[UserOverlay]) -> Result<(), String> {
-    if overlays.iter().any(|overlay| subtype(overlay.kind).is_none()) {
-        return Err("아직 PDF 저장을 지원하지 않는 양식/서명/마스킹 등이 있습니다. 현재 강조·밑줄·취소선·연필 주석만 저장할 수 있습니다.".into());
+    // Signatures and redactions are part of the page; AppState::export_copy adds them.
+    if overlays.iter().any(|overlay| subtype(overlay.kind).is_none()
+        && !matches!(overlay.kind, OverlayKind::SignatureImage(_) | OverlayKind::Redaction)) {
+        return Err("아직 PDF 저장을 지원하지 않는 도형·스탬프·메모가 있습니다.".into());
     }
     for overlay in overlays {
         let Some(kind) = subtype(overlay.kind) else { continue };
         let page = FPDF_LoadPage(doc, overlay.page_index);
         if page.is_null() { return Err("주석 페이지를 열 수 없습니다".into()); }
-        let result = write_annotation(page, overlay, kind);
+        let result = if kind == 13 { write_form(doc, page, overlay) } else { write_annotation(page, overlay, kind) };
         FPDF_ClosePage(page);
         result?;
     }
     Ok(())
+}
+// Saved as a visible stamp plus private editing data, so a reopened file can
+// still be edited here while other readers show the entered value.
+unsafe fn write_form(doc: *mut c_void, raw: *mut c_void, overlay: &UserOverlay) -> Result<(), String> {
+    let page = std::mem::ManuallyDrop::new(bake::Page(raw));
+    let (w, h) = page.size();
+    let (x, y) = (overlay.x1.min(overlay.x2) + 4.0 / w, overlay.y1.min(overlay.y2) + 4.0 / h);
+    let text = match overlay.kind {
+        OverlayKind::FormCheck => if overlay.checked { "[V]" } else { "[ ]" },
+        OverlayKind::FormRadio => if overlay.checked { "(●)" } else { "( )" },
+        _ => overlay.label.as_str(),
+    };
+    let stamp = bake::text_image(text, 11.0);
+    let (x2, y2) = match &stamp {
+        Some((image, scale)) => (x + f64::from(image.width) / scale / w, y + f64::from(image.height) / scale / h),
+        None => (x + 8.0 / w, y + 8.0 / h),
+    };
+    let m = page.place(x, y, x2, y2);
+    let xs = [m.e, m.e + m.a, m.e + m.c, m.e + m.a + m.c];
+    let ys = [m.f, m.f + m.b, m.f + m.d, m.f + m.b + m.d];
+    let low = |v: [f32; 4]| v.into_iter().fold(f32::INFINITY, f32::min);
+    let high = |v: [f32; 4]| v.into_iter().fold(f32::NEG_INFINITY, f32::max);
+    let rect = PdfRectF { left: low(xs), top: high(ys), right: high(xs), bottom: low(ys) };
+    let annot = FPDFPage_CreateAnnot(raw, 13);
+    if annot.is_null() { return Err("양식 저장 실패".into()); }
+    let result = (|| {
+        if FPDFAnnot_SetRect(annot, &rect) == 0 { return Err("양식 위치 저장 실패".to_string()); }
+        if let Some((image, _)) = &stamp {
+            let object = bake::image_object(doc, image.width, image.height, &image.pixels, &m)?;
+            if FPDFAnnot_AppendObject(annot, object) == 0 { return Err("양식 값 저장 실패".into()); }
+        }
+        if FPDFAnnot_SetStringValue(annot, b"DaPDFOverlayV1\0".as_ptr() as _, to_wstring(&encode(overlay)).as_ptr()) == 0 {
+            return Err("양식 편집 정보 저장 실패".into());
+        }
+        FPDFAnnot_SetStringValue(annot, b"T\0".as_ptr() as _, to_wstring("DaPDF").as_ptr());
+        FPDFAnnot_SetStringValue(annot, b"Contents\0".as_ptr() as _, to_wstring(text).as_ptr());
+        FPDFAnnot_SetFlags(annot, 4); // printable
+        Ok(())
+    })();
+    FPDFPage_CloseAnnot(annot);
+    result
 }
 unsafe fn write_annotation(page: *mut c_void, overlay: &UserOverlay, kind: i32) -> Result<(), String> {
     let annot = FPDFPage_CreateAnnot(page, kind);
@@ -122,14 +219,23 @@ unsafe fn write_annotation(page: *mut c_void, overlay: &UserOverlay, kind: i32) 
         let right = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max) as f32 * width;
         let top = (1.0 - ys.iter().copied().fold(f64::INFINITY, f64::min)) as f32 * height;
         let bottom = (1.0 - ys.iter().copied().fold(f64::NEG_INFINITY, f64::max)) as f32 * height;
-        let rect = PdfRectF { left: left - 1.0, top: top + 1.0, right: right + 1.0, bottom: bottom - 1.0 };
+        let ink_width = f32::from(overlay.pencil_style.half_points) / 2.0;
+        let padding = if kind == 15 { (ink_width / 2.0).max(1.0) } else { 1.0 };
+        let rect = PdfRectF { left: left - padding, top: top + padding, right: right + padding, bottom: bottom - padding };
         if FPDFAnnot_SetRect(annot, &rect) == 0 { return Err("주석 영역 설정 실패".into()); }
-        let (r, g, b, a) = if kind == 9 { (255, 220, 0, 120) } else { (35, 80, 210, 255) };
+        let (r, g, b, a) = if kind == 9 {
+            let color = overlay.highlight_color;
+            (color & 255, (color >> 8) & 255, (color >> 16) & 255, u32::from(highlight::ALPHA))
+        } else if kind == 15 {
+            let color = overlay.pencil_style.color;
+            let alpha = if overlay.kind == OverlayKind::FreehandHighlight { u32::from(highlight::ALPHA) } else { 255 };
+            (color & 255, (color >> 8) & 255, (color >> 16) & 255, alpha)
+        } else { (35, 80, 210, 255) };
         if FPDFAnnot_SetColor(annot, 0, r, g, b, a) == 0 { return Err("주석 색상 설정 실패".into()); }
         if kind == 15 {
             let points: Vec<_> = overlay.points.iter().map(|(x,y)| PdfPointF { x: *x as f32 * width, y: (1.0 - *y) as f32 * height }).collect();
             if points.len() < 2 || FPDFAnnot_AddInkStroke(annot, points.as_ptr(), points.len()) < 0 { return Err("연필 주석 저장 실패".into()); }
-            if FPDFAnnot_SetBorder(annot, 0.0, 0.0, 1.5) == 0 { return Err("연필 두께 저장 실패".into()); }
+            if FPDFAnnot_SetBorder(annot, 0.0, 0.0, ink_width) == 0 { return Err("연필 두께 저장 실패".into()); }
         } else {
             let quad = PdfQuad { values: [left, top, right, top, left, bottom, right, bottom] };
             if FPDFAnnot_AppendAttachmentPoints(annot, &quad) == 0 { return Err("텍스트 주석 위치 저장 실패".into()); }
@@ -169,6 +275,54 @@ pub(super) unsafe fn take_managed_overlays(doc: *mut c_void) -> Vec<UserOverlay>
     }
     overlays.reverse();
     overlays
+}
+
+pub(super) unsafe fn sidebar_pdf_rows(doc: *mut c_void) -> Vec<(i32, String)> {
+    let mut rows = Vec::new();
+    if doc.is_null() { return rows; }
+    for index in 0..FPDF_GetPageCount(doc) {
+        let page = FPDF_LoadPage(doc, index);
+        if page.is_null() { continue; }
+        for i in 0..FPDFPage_GetAnnotCount(page) {
+            let annot = FPDFPage_GetAnnot(page, i);
+            if annot.is_null() { continue; }
+            // Link, popup and widget are navigation, comment UI and form controls.
+            if !matches!(FPDFAnnot_GetSubtype(annot), 2 | 16 | 20) {
+                let key = b"Contents\0".as_ptr().cast();
+                let bytes = FPDFAnnot_GetStringValue(annot, key, null_mut(), 0);
+                let mut label = String::new();
+                if (4..=65_536).contains(&bytes) && bytes % 2 == 0 {
+                    let mut buffer = vec![0u16; bytes as usize / 2];
+                    if FPDFAnnot_GetStringValue(annot, key, buffer.as_mut_ptr(), bytes) == bytes {
+                        label = String::from_utf16_lossy(&buffer[..buffer.len() - 1]);
+                    }
+                }
+                let label = label.trim();
+                rows.push((index, if label.is_empty() { "PDF 주석".into() } else { label.into() }));
+            }
+            FPDFPage_CloseAnnot(annot);
+        }
+        FPDF_ClosePage(page);
+    }
+    rows
+}
+
+pub(super) fn sidebar_row(overlay: &UserOverlay) -> Option<(i32, &str)> {
+    let kind = match overlay.kind {
+        OverlayKind::Highlight | OverlayKind::AreaHighlight | OverlayKind::FreehandHighlight => "형광펜",
+        OverlayKind::Underline => "밑줄",
+        OverlayKind::Strikeout => "취소선",
+        OverlayKind::RectShape => "사각형",
+        OverlayKind::LineShape => "선",
+        OverlayKind::Pencil => "연필",
+        OverlayKind::StampApproved | OverlayKind::StampDraft => "스탬프",
+        OverlayKind::Note => "메모",
+        OverlayKind::Redaction => "가리기",
+        OverlayKind::SignatureImage(_) => "서명",
+        OverlayKind::FormText | OverlayKind::FormCheck | OverlayKind::FormRadio | OverlayKind::FormDropdown => return None,
+    };
+    let label = overlay.label.trim();
+    Some((overlay.page_index, if label.is_empty() { kind } else { label }))
 }
 
 #[cfg(test)]

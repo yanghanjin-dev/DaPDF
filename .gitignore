@@ -1,14 +1,2 @@
-﻿/target/
-Cargo.lock
-/dist/
-/.tools/
-*.zip
-RELEASE_NOTES_*.md
-*.exe
-*.obj
-*.pdb
-*.ilk
-.DS_Store
-Thumbs.db
-.vscode/
-.idea/
+dist/
+vendor/

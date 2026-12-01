@@ -1,7 +1,17 @@
 use super::*;
 
 use windows_sys::Win32::UI::Input::Ime::{ImmGetContext, ImmReleaseContext,
-    ImmGetCompositionStringW, ImmSetCandidateWindow, CANDIDATEFORM};
+    ImmGetCompositionStringW, ImmNotifyIME, ImmSetCandidateWindow, CANDIDATEFORM, NI_COMPOSITIONSTR, CPS_CANCEL};
+
+pub(super) fn cancel_search_composition(hwnd: HWND) {
+    unsafe {
+        let context = ImmGetContext(hwnd);
+        if !context.is_null() {
+            ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            ImmReleaseContext(hwnd, context);
+        }
+    }
+}
 
 unsafe fn composition_string(context: *mut c_void, index: u32) -> String {
     let bytes = ImmGetCompositionStringW(context, index, null_mut(), 0);
@@ -35,7 +45,7 @@ impl AppState {
         if text.len() > 1 { GetTextExtentPoint32W(hdc, text.as_ptr(), (text.len() - 1) as i32, &mut size); }
         SelectObject(hdc, old); ReleaseDC(hwnd, hdc);
         let form = CANDIDATEFORM { dwIndex: 0, dwStyle: 0x40,
-            ptCurrentPos: POINT { x: (20 + size.cx).min(self.sidebar_width - 24), y: self.top_bar_offset() + SIDEBAR_TAB_HEIGHT + 52 },
+            ptCurrentPos: POINT { x: self.sidebar_rail_width() + (20 + size.cx).min(self.sidebar_width - 24), y: self.top_bar_offset() + SIDEBAR_TAB_HEIGHT + 52 },
             rcArea: zeroed() };
         ImmSetCandidateWindow(context, &form);
     }

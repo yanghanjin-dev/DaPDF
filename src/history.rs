@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 #[derive(Clone,PartialEq)]
 pub(super) struct EditSnapshot {
-    native: Arc<Vec<u8>>, overlays: Vec<UserOverlay>, watermark: Option<String>,
+    native: Arc<Vec<u8>>, overlays: Vec<UserOverlay>, watermark: Option<String>, settings: watermark::Settings,
     tint: Option<(u8,u8,u8)>, header: Option<String>, numbers: bool, bates: bool,
 }
 #[derive(Default)]
@@ -20,7 +20,7 @@ impl AppState {
                 self.history.native_cache=Some(bytes.clone()); bytes
             }
         };
-        Ok(EditSnapshot {native,overlays:self.overlays.clone(),watermark:self.watermark_text.clone(),tint:self.page_bg_tint,
+        Ok(EditSnapshot {native,overlays:self.overlays.clone(),watermark:self.watermark_text.clone(),settings:self.watermark_settings.clone(),tint:self.page_bg_tint,
             header:self.header_footer_text.clone(),numbers:self.show_page_numbers,bates:self.show_bates_numbers})
     }
     pub(super) fn mark_saved(&mut self)->Result<(),String> {
@@ -33,7 +33,7 @@ impl AppState {
     pub(super) fn has_unsaved_changes(&self)->bool {
         if self.doc.is_null() { return false; }
         match (&self.history.native_cache,&self.history.saved) {
-            (Some(native),Some(saved))=> native!=&saved.native || self.overlays!=saved.overlays || self.watermark_text!=saved.watermark ||
+            (Some(native),Some(saved))=> native!=&saved.native || self.overlays!=saved.overlays || self.watermark_text!=saved.watermark || self.watermark_settings!=saved.settings ||
                 self.page_bg_tint!=saved.tint || self.header_footer_text!=saved.header || self.show_page_numbers!=saved.numbers || self.show_bates_numbers!=saved.bates,
             _=>true,
         }
@@ -67,7 +67,7 @@ impl AppState {
         self.doc=loaded.0; std::mem::forget(loaded);
         self.pdf_bytes=bytes;
         self.history.native_cache=Some(target.native);
-        self.overlays=target.overlays;self.watermark_text=target.watermark;self.page_bg_tint=target.tint;
+        self.overlays=target.overlays;self.watermark_text=target.watermark;self.watermark_settings=target.settings;self.page_bg_tint=target.tint;
         self.header_footer_text=target.header;self.show_page_numbers=target.numbers;self.show_bates_numbers=target.bates;
         self.page_count=unsafe {FPDF_GetPageCount(self.doc)};
         self.current_page=self.current_page.min(self.page_count-1).max(0);

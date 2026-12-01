@@ -12,9 +12,7 @@ extern "system" {
 }
 pub(super) unsafe fn print_document(state: &AppState, hdc: *mut c_void, first: i32, last: i32, output: Option<&str>) -> Result<(),String> {
     if first < 0 || last < first || last >= state.page_count { return Err("인쇄 페이지 범위를 확인하세요".into()); }
-    let bytes = annotations::serialize_document(state.doc,None)?;
-    let copy = annotations::PdfDocument::from_bytes(&bytes)?;
-    annotations::write_overlays(copy.0,&state.overlays)?;
+    let copy = state.export_copy()?;
     let name = to_wstring(&state.file_name);
     let target = output.map(to_wstring);
     let info = DocInfo { size: size_of::<DocInfo>() as i32, name: name.as_ptr(), output: target.as_ref().map_or(null(),|s|s.as_ptr()), datatype:null(),flags:0 };
@@ -23,7 +21,7 @@ pub(super) unsafe fn print_document(state: &AppState, hdc: *mut c_void, first: i
         let (paper_w,paper_h) = (GetDeviceCaps(hdc,8),GetDeviceCaps(hdc,10));
         if paper_w <= 0 || paper_h <= 0 { return Err("인쇄 가능 영역을 읽을 수 없습니다".into()); }
         for index in first..=last {
-            let page = FPDF_LoadPage(copy.0,index);
+            let page = FPDF_LoadPage(copy.doc(),index);
             if page.is_null() { return Err("인쇄 페이지 로드 실패".into()); }
             let (pw,ph) = (FPDF_GetPageWidth(page),FPDF_GetPageHeight(page));
             let scale = (paper_w as f64 / pw).min(paper_h as f64 / ph);
