@@ -37,7 +37,7 @@ impl AppState {
         if action==IDM_ORG_REORDER {self.reorder_pages(&pages)?;self.refresh_view(hwnd,true);return Ok(());}
         let Some(path)=save_custom_dialog(hwnd,"pages.pdf","PDF 문서 (*.pdf)\0*.pdf\0\0","pdf") else {return Err("페이지 작업을 취소했습니다".into())};
         let bytes=annotations::serialize_document(self.doc,None)?;
-        let source=annotations::PdfDocument::from_bytes(&bytes)?;
+        let source=annotations::PdfDocument::from_bytes(&bytes,self.doc_password.as_deref())?;
         annotations::write_overlays(source.0,&self.overlays)?;
         if action==IDM_ORG_SPLIT_PDF {
             let base=Path::new(&path);let stem=base.file_stem().and_then(|s|s.to_str()).unwrap_or("page");

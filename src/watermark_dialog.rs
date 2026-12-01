@@ -5,12 +5,12 @@ use windows_sys::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETSEL};
 const TEXT_ID: i32 = 100;
 struct DialogState { initial: String, result: Option<String> }
 
-fn word(data: &mut Vec<u8>, value: u16) { data.extend_from_slice(&value.to_le_bytes()); }
-fn dword(data: &mut Vec<u8>, value: u32) { data.extend_from_slice(&value.to_le_bytes()); }
-fn string(data: &mut Vec<u8>, text: &str) {
+pub(super) fn word(data: &mut Vec<u8>, value: u16) { data.extend_from_slice(&value.to_le_bytes()); }
+pub(super) fn dword(data: &mut Vec<u8>, value: u32) { data.extend_from_slice(&value.to_le_bytes()); }
+pub(super) fn string(data: &mut Vec<u8>, text: &str) {
     for unit in text.encode_utf16().chain(Some(0)) { word(data, unit); }
 }
-fn control(data: &mut Vec<u8>, id: u16, class: u16, title: &str, rect: [u16; 4], style: u32) {
+pub(super) fn control(data: &mut Vec<u8>, id: u16, class: u16, title: &str, rect: [u16; 4], style: u32) {
     while data.len() % 4 != 0 { data.push(0); }
     dword(data, WS_CHILD | WS_VISIBLE | style); dword(data, 0);
     for value in rect { word(data, value); }

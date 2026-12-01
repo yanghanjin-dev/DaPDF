@@ -20,6 +20,7 @@ mod pages;
 mod conversion;
 mod ime;
 mod watermark_dialog;
+mod password_dialog;
 
 use windows_sys::Win32::{
     Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
@@ -701,6 +702,9 @@ struct AppState {
     toolbar_height: i32,
     doc: *mut c_void,
     pdf_bytes: Vec<u8>,
+    /// Password that unlocked the open document. PDFium keeps encryption when
+    /// serializing, so internal reloads (save, undo, print, page tools) need it.
+    doc_password: Option<CString>,
     current_path: Option<String>,
     file_name: String,
     page_count: i32,
@@ -797,6 +801,7 @@ impl AppState {
             toolbar_height: TOOLBAR_HEIGHT,
             doc: null_mut(),
             pdf_bytes: Vec::new(),
+            doc_password: None,
             current_path: None,
             file_name: String::from("파일 없음 (상단 [열기] 버튼 또는 O키로 열기)"),
             page_count: 0,
@@ -1134,6 +1139,7 @@ impl AppState {
             self.doc = new_doc;
             self.history = history::EditHistory::default();
             self.pdf_bytes.clear();
+            self.doc_password = None;
             self.current_path = None;
             self.file_name = String::from("제목 없음-1.pdf");
             self.page_count = FPDF_GetPageCount(self.doc);
@@ -1205,7 +1211,7 @@ impl AppState {
             // Save a separate document so retries cannot duplicate annotations or
             // mutate the editable in-memory document on an I/O failure.
             let document_bytes = annotations::serialize_document(self.doc, None)?;
-            let copy = annotations::PdfDocument::from_bytes(&document_bytes)?;
+            let copy = annotations::PdfDocument::from_bytes(&document_bytes, self.doc_password.as_deref())?;
             annotations::write_overlays(copy.0, &self.overlays)?;
             let mut ctx = FileWriteContext {
                 fw: FPDF_FILEWRITE { version: 1, WriteBlock: Some(write_block_cb) },
@@ -1227,21 +1233,41 @@ impl AppState {
         }
     }
 
-    fn load_file(&mut self, path: &str) -> Result<(), String> {
+    fn read_pdf_file(path: &str) -> Result<Vec<u8>, String> {
         let bytes = fs::read(path).map_err(|e| format!("파일 읽기 실패: {}", e))?;
         if bytes.is_empty() {
             return Err("빈 파일입니다.".to_string());
         }
-        let new_doc = unsafe { FPDF_LoadMemDocument(bytes.as_ptr() as *const c_void, bytes.len() as c_int, null()) };
-        if new_doc.is_null() {
-            let err = unsafe { FPDF_GetLastError() };
-            return Err(format!("PDFium 로드 에러 (코드: {})", err));
+        Ok(bytes)
+    }
+
+    /// Opens a document without prompting; encrypted files fail with a password error.
+    fn load_file(&mut self, path: &str) -> Result<(), String> {
+        let bytes = Self::read_pdf_file(path)?;
+        let doc = unsafe { annotations::PdfDocument::load(&bytes, None) }.map_err(annotations::load_error_message)?;
+        self.install_document(path, bytes, doc, None)
+    }
+
+    /// Opens a document, asking for a password if it is encrypted.
+    /// Returns `Ok(false)` when the user cancelled the password prompt.
+    fn open_file_interactive(&mut self, hwnd: HWND, path: &str) -> Result<bool, String> {
+        let bytes = Self::read_pdf_file(path)?;
+        let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+        match unsafe { password_dialog::load_interactive(hwnd, &bytes, name)? } {
+            Some((doc, password)) => self.install_document(path, bytes, doc, password).map(|()| true),
+            None => Ok(false),
         }
+    }
+
+    fn install_document(&mut self, path: &str, bytes: Vec<u8>, doc: annotations::PdfDocument, password: Option<CString>) -> Result<(), String> {
+        let new_doc = doc.0;
+        std::mem::forget(doc);
         if !self.doc.is_null() {
             unsafe { FPDF_CloseDocument(self.doc) };
         }
         self.pdf_bytes = bytes;
         self.doc = new_doc;
+        self.doc_password = password;
         self.current_path = Some(path.to_string());
         self.page_count = unsafe { FPDF_GetPageCount(self.doc) };
         self.current_page = 0;
@@ -1345,13 +1371,19 @@ impl AppState {
         }
         let Some(ext_path) = open_file_dialog(hwnd) else { return };
         let Ok(bytes) = fs::read(&ext_path) else { return };
+        let ext_name = Path::new(&ext_path).file_name().and_then(|n| n.to_str()).unwrap_or(&ext_path).to_string();
         unsafe {
-            let src_doc = FPDF_LoadMemDocument(bytes.as_ptr() as *const c_void, bytes.len() as c_int, null());
-            if src_doc.is_null() {
-                self.status_msg = Some("병합할 PDF 파일을 열 수 없습니다".to_string());
-                update_window_title(hwnd, self);
-                return;
-            }
+            let src = match password_dialog::load_interactive(hwnd, &bytes, &ext_name) {
+                Ok(Some((src, _))) => src,
+                Ok(None) => return,
+                Err(err) => {
+                    self.status_msg = Some(format!("병합할 PDF 파일을 열 수 없습니다: {}", err));
+                    update_window_title(hwnd, self);
+                    return;
+                }
+            };
+            let src_doc = src.0;
+            std::mem::forget(src);
             let insert_idx = if at_end { self.page_count } else { (self.current_page + 1).min(self.page_count) };
             let added = FPDF_GetPageCount(src_doc);
             let ok = FPDF_ImportPages(self.doc, src_doc, null(), insert_idx);
@@ -1506,11 +1538,17 @@ impl AppState {
         }
         let Some(other_path) = open_file_dialog(hwnd) else { return };
         let Ok(bytes) = fs::read(&other_path) else { return };
+        let other_name = Path::new(&other_path).file_name().and_then(|n| n.to_str()).unwrap_or(&other_path).to_string();
         unsafe {
-            let doc2 = FPDF_LoadMemDocument(bytes.as_ptr() as *const c_void, bytes.len() as c_int, null());
-            if doc2.is_null() {
-                return;
-            }
+            let doc2 = match password_dialog::load_interactive(hwnd, &bytes, &other_name) {
+                Ok(Some((doc2, _))) => { let raw = doc2.0; std::mem::forget(doc2); raw }
+                Ok(None) => return,
+                Err(err) => {
+                    self.status_msg = Some(format!("비교할 PDF 파일을 열 수 없습니다: {}", err));
+                    update_window_title(hwnd, self);
+                    return;
+                }
+            };
             let count2 = FPDF_GetPageCount(doc2);
             let min_pages = self.page_count.min(count2);
             let mut diff_pages = Vec::new();
@@ -3462,8 +3500,9 @@ unsafe fn handle_menu_command(hwnd: HWND, cmd_id: u16, state: &mut AppState) {
         IDM_FILE_FROM_CLIPBOARD => state.create_pdf_from_clipboard(hwnd),
         IDM_FILE_OPEN => {
             if let Some(path) = open_file_dialog(hwnd) {
-                match state.load_file(&path) {
-                    Ok(()) => state.refresh_view(hwnd, true),
+                match state.open_file_interactive(hwnd, &path) {
+                    Ok(true) => state.refresh_view(hwnd, true),
+                    Ok(false) => {}
                     Err(err) => {
                         state.status_msg = Some(format!("열기 실패: {}", err));
                         state.refresh_view(hwnd, false);
@@ -3837,8 +3876,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if DragQueryFileW(hdrop, 0, buf.as_mut_ptr(), buf.len() as u32) > 0 {
                     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
                     let path = String::from_utf16_lossy(&buf[..len]);
-                    if state.confirm_unsaved(hwnd) && state.load_file(&path).is_ok() {
-                        state.refresh_view(hwnd, true);
+                    if state.confirm_unsaved(hwnd) {
+                        match state.open_file_interactive(hwnd, &path) {
+                            Ok(true) => state.refresh_view(hwnd, true),
+                            Ok(false) => {}
+                            Err(err) => {
+                                state.status_msg = Some(format!("열기 실패: {}", err));
+                                state.refresh_view(hwnd, false);
+                            }
+                        }
                     }
                 }
                 DragFinish(hdrop);
@@ -4722,7 +4768,8 @@ fn main() {
 
     let mut app_state = AppState::new();
     if Path::new(&initial_pdf).exists() {
-        let _ = app_state.load_file(&initial_pdf);
+        // No main window exists yet, so the password prompt is shown unowned.
+        let _ = app_state.open_file_interactive(null_mut(), &initial_pdf);
     }
 
     unsafe {
