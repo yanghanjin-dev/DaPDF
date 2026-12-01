@@ -439,7 +439,9 @@ fn saved_edits_roundtrip(output: &Path) {
 
     // Saving again does not stack another copy of anything.
     reopened.save_pdf_to_path(path.to_str().unwrap(), None).unwrap();
-    let again = unsafe { annotations::PdfDocument::from_bytes(&fs::read(&path).unwrap(),None).unwrap() };
+    // PDFium reads from the buffer lazily, so it must outlive the document.
+    let again_bytes = fs::read(&path).unwrap();
+    let again = unsafe { annotations::PdfDocument::from_bytes(&again_bytes,None).unwrap() };
     assert_eq!([unsafe { content::object_count(again.0, 0) }, unsafe { content::object_count(again.0, 1) }], objects);
     assert_eq!(page_text(again.0, 0).matches("CONFIDENTIAL").count(), page_text(saved.0, 0).matches("CONFIDENTIAL").count());
 
@@ -447,7 +449,9 @@ fn saved_edits_roundtrip(output: &Path) {
     reopened.watermark_text = None;
     reopened.page_bg_tint = None;
     reopened.save_pdf_to_path(path.to_str().unwrap(), None).unwrap();
-    let cleared = unsafe { annotations::PdfDocument::from_bytes(&fs::read(&path).unwrap(),None).unwrap() };
+    // PDFium reads from the buffer lazily, so it must outlive the document.
+    let cleared_bytes = fs::read(&path).unwrap();
+    let cleared = unsafe { annotations::PdfDocument::from_bytes(&cleared_bytes,None).unwrap() };
     assert!(!page_text(cleared.0, 0).contains("CONFIDENTIAL"));
     assert_eq!(render_pixel(cleared.0, 1, 3, 3), [255, 255, 255, 255]);
 }
@@ -469,7 +473,9 @@ fn flatten_is_not_repeated(output: &Path) {
     // Saving after flattening keeps one copy, and it is no longer editable.
     let path = output.join("flattened.pdf");
     state.save_pdf_to_path(path.to_str().unwrap(), None).unwrap();
-    let saved = unsafe { annotations::PdfDocument::from_bytes(&fs::read(&path).unwrap(),None).unwrap() };
+    // PDFium reads from the buffer lazily, so it must outlive the document.
+    let saved_bytes = fs::read(&path).unwrap();
+    let saved = unsafe { annotations::PdfDocument::from_bytes(&saved_bytes,None).unwrap() };
     assert_eq!(unsafe { content::object_count(saved.0, 0) }, after_first);
     assert_eq!(page_text(saved.0, 0).matches("홍길동").count(), 1);
     let mut reopened = AppState::new();
