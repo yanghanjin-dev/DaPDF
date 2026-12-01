@@ -279,6 +279,8 @@ fn pdf_open_render_search_edit_save_roundtrip() {
         assert_eq!(unsafe {FPDF_GetPageCount(split.0)},1);
         annotations::atomic_write(&output.join(format!("split-{}.pdf",index)),&unsafe {annotations::serialize_document(split.0,None).unwrap()}).unwrap();
     }
+    saved_edits_roundtrip(&output);
+    flatten_is_not_repeated(&output);
     fs::write(output.join("conversion.docx"),conversion::docx_bytes(&["한글 & <텍스트>\nSecond line".into(),"Next page".into()])).unwrap();
     if env::var_os("DAPDF_TEST_OCR").is_some() {
         let recognized=reopened.ocr_page(0).unwrap();
@@ -300,4 +302,145 @@ fn pdf_open_render_search_edit_save_roundtrip() {
         let printed=unsafe {annotations::PdfDocument::from_bytes(&bytes).unwrap()};
         assert_eq!(unsafe {FPDF_GetPageCount(printed.0)},1);
     }
+}
+
+fn page_text(doc: *mut c_void, index: i32) -> String {
+    unsafe {
+        let page = FPDF_LoadPage(doc, index);
+        let text_page = FPDFText_LoadPage(page);
+        let count = FPDFText_CountChars(text_page);
+        let mut buffer = vec![0u16; count as usize + 1];
+        FPDFText_GetText(text_page, 0, count, buffer.as_mut_ptr());
+        FPDFText_ClosePage(text_page);
+        FPDF_ClosePage(page);
+        String::from_utf16_lossy(&buffer[..count as usize])
+    }
+}
+
+fn render_pixel(doc: *mut c_void, index: i32, x: i32, y: i32) -> [u8; 4] {
+    unsafe {
+        let page = FPDF_LoadPage(doc, index);
+        let (w, h) = (FPDF_GetPageWidth(page) as i32, FPDF_GetPageHeight(page) as i32);
+        let bitmap = FPDFBitmap_Create(w, h, 1);
+        FPDFBitmap_FillRect(bitmap, 0, 0, w, h, 0xffffffff);
+        FPDF_RenderPageBitmap(bitmap, page, 0, 0, w, h, 0, 0);
+        let offset = y as usize * FPDFBitmap_GetStride(bitmap) as usize + x as usize * 4;
+        let pixel = std::slice::from_raw_parts(FPDFBitmap_GetBuffer(bitmap).add(offset), 4).try_into().unwrap();
+        FPDFBitmap_Destroy(bitmap);
+        FPDF_ClosePage(page);
+        pixel
+    }
+}
+
+fn overlay(page: i32, kind: OverlayKind, x: f64, y: f64, label: &str, checked: bool) -> UserOverlay {
+    UserOverlay { page_index: page, kind, x1: x, y1: y, x2: x + 0.25, y2: y + 0.05, points: vec![], label: label.into(), checked }
+}
+
+fn sample_signature() -> SignatureStampData {
+    // White paper with a dark stroke through the middle rows.
+    let (w, h) = (40, 20);
+    let mut raw = Vec::new();
+    for y in 0..h { for _ in 0..w {
+        let dark = (8..12).contains(&y);
+        let (c, a) = if dark { (20, 255) } else { (255, 0) };
+        raw.extend_from_slice(&[c, c, c, a]);
+    } }
+    content::signature_from_bgra(w, h, raw)
+}
+
+fn edited_state(output: &Path) -> AppState {
+    let mut state = AppState::new();
+    state.load_file(concat!(env!("CARGO_MANIFEST_DIR"), "/test-한글.pdf")).unwrap();
+    state.watermark_text = Some("CONFIDENTIAL / 기밀".into());
+    state.page_bg_tint = Some((252, 248, 227));
+    state.signatures.push(sample_signature());
+    state.overlays = vec![
+        overlay(0, OverlayKind::FormText, 0.1, 0.55, "홍길동", false),
+        overlay(0, OverlayKind::FormCheck, 0.1, 0.62, "Check", true),
+        overlay(0, OverlayKind::FormRadio, 0.3, 0.62, "Radio", false),
+        overlay(0, OverlayKind::FormDropdown, 0.1, 0.70, "선택 1: 승인", false),
+        overlay(1, OverlayKind::Redaction, 0.1, 0.10, "REDACTED", false),
+        overlay(1, OverlayKind::SignatureImage(0), 0.5, 0.80, "SIGNATURE", true),
+        overlay(0, OverlayKind::Highlight, 0.2, 0.3, "", false),
+    ];
+    let _ = output;
+    state
+}
+
+fn saved_edits_roundtrip(output: &Path) {
+    let mut state = edited_state(output);
+    let path = output.join("saved-edits.pdf");
+    state.save_pdf_to_path(path.to_str().unwrap(), None).unwrap();
+
+    // Other readers see the edits as ordinary page content.
+    let bytes = fs::read(&path).unwrap();
+    let saved = unsafe { annotations::PdfDocument::from_bytes(&bytes).unwrap() };
+    for page in 0..2 { let text = page_text(saved.0, page); assert!(text.contains("CONFIDENTIAL") && text.contains("기밀"), "watermark on page {}", page + 1); }
+    assert!(page_text(saved.0, 0).contains("홍길동"));
+    assert!(page_text(saved.0, 0).contains("승인"));
+    assert_eq!(render_pixel(saved.0, 1, 3, 3), [227, 248, 252, 255], "background colour is saved");
+    let objects = [unsafe { content::object_count(saved.0, 0) }, unsafe { content::object_count(saved.0, 1) }];
+
+    // DaPDF restores the same editable state and removes the drawn copies.
+    let mut reopened = AppState::new();
+    reopened.load_file(path.to_str().unwrap()).unwrap();
+    assert_eq!(reopened.watermark_text.as_deref(), Some("CONFIDENTIAL / 기밀"));
+    assert_eq!(reopened.page_bg_tint, Some((252, 248, 227)));
+    assert_eq!(reopened.overlays.len(), state.overlays.len());
+    for expected in &state.overlays {
+        let found = reopened.overlays.iter().find(|o| o.page_index == expected.page_index && o.label == expected.label
+            && o.x1 == expected.x1 && o.y1 == expected.y1 && o.x2 == expected.x2 && o.y2 == expected.y2 && o.checked == expected.checked);
+        let found = found.unwrap_or_else(|| panic!("overlay {:?} was not restored", expected.label));
+        match (found.kind, expected.kind) {
+            (OverlayKind::SignatureImage(index), OverlayKind::SignatureImage(_)) => {
+                let image = &reopened.signatures[index];
+                assert_eq!((image.width, image.height), (40, 20));
+                assert_eq!(image.raw_bgra[3], 0, "paper stays transparent");
+                assert_eq!(image.raw_bgra[(10 * 40 + 5) * 4 + 3], 255, "stroke stays opaque");
+            }
+            (a, b) => assert!(a == b),
+        }
+    }
+    assert!(!reopened.is_dirty());
+    assert!(!page_text(reopened.doc, 0).contains("CONFIDENTIAL"), "drawn copies are lifted out while editing");
+
+    // Saving again does not stack another copy of anything.
+    reopened.save_pdf_to_path(path.to_str().unwrap(), None).unwrap();
+    let again = unsafe { annotations::PdfDocument::from_bytes(&fs::read(&path).unwrap()).unwrap() };
+    assert_eq!([unsafe { content::object_count(again.0, 0) }, unsafe { content::object_count(again.0, 1) }], objects);
+    assert_eq!(page_text(again.0, 0).matches("CONFIDENTIAL").count(), page_text(saved.0, 0).matches("CONFIDENTIAL").count());
+
+    // Removing the watermark and background takes them out of the file.
+    reopened.watermark_text = None;
+    reopened.page_bg_tint = None;
+    reopened.save_pdf_to_path(path.to_str().unwrap(), None).unwrap();
+    let cleared = unsafe { annotations::PdfDocument::from_bytes(&fs::read(&path).unwrap()).unwrap() };
+    assert!(!page_text(cleared.0, 0).contains("CONFIDENTIAL"));
+    assert_eq!(render_pixel(cleared.0, 1, 3, 3), [255, 255, 255, 255]);
+}
+
+fn flatten_is_not_repeated(output: &Path) {
+    let mut state = edited_state(output);
+    state.watermark_text = None;
+    state.page_bg_tint = None;
+    let before = unsafe { content::object_count(state.doc, 0) };
+    let first = unsafe { state.flatten_page(0).unwrap() };
+    assert_eq!(first, 5);
+    assert!(state.overlays.iter().all(|o| o.page_index != 0), "flattened items leave the editable list");
+    let after_first = unsafe { content::object_count(state.doc, 0) };
+    assert!(after_first > before);
+    assert!(page_text(state.doc, 0).contains("홍길동"));
+    assert_eq!(unsafe { state.flatten_page(0).unwrap() }, 0);
+    assert_eq!(unsafe { content::object_count(state.doc, 0) }, after_first, "second flatten adds nothing");
+
+    // Saving after flattening keeps one copy, and it is no longer editable.
+    let path = output.join("flattened.pdf");
+    state.save_pdf_to_path(path.to_str().unwrap(), None).unwrap();
+    let saved = unsafe { annotations::PdfDocument::from_bytes(&fs::read(&path).unwrap()).unwrap() };
+    assert_eq!(unsafe { content::object_count(saved.0, 0) }, after_first);
+    assert_eq!(page_text(saved.0, 0).matches("홍길동").count(), 1);
+    let mut reopened = AppState::new();
+    reopened.load_file(path.to_str().unwrap()).unwrap();
+    assert!(reopened.overlays.iter().all(|o| o.page_index != 0));
+    assert_eq!(reopened.overlays.len(), 2, "page 2 items are still editable");
 }

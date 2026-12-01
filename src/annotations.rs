@@ -97,9 +97,7 @@ fn decode(value: &str, page: i32) -> Option<UserOverlay> {
 }
 
 pub(super) unsafe fn write_overlays(doc: *mut c_void, overlays: &[UserOverlay]) -> Result<(), String> {
-    if overlays.iter().any(|overlay| subtype(overlay.kind).is_none()) {
-        return Err("아직 PDF 저장을 지원하지 않는 양식/서명/마스킹 등이 있습니다. 현재 강조·밑줄·취소선·연필 주석만 저장할 수 있습니다.".into());
-    }
+    // Other kinds are drawn into page content by `content::write`.
     for overlay in overlays {
         let Some(kind) = subtype(overlay.kind) else { continue };
         let page = FPDF_LoadPage(doc, overlay.page_index);

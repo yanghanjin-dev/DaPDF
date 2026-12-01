@@ -14,7 +14,7 @@ pub(super) unsafe fn print_document(state: &AppState, hdc: *mut c_void, first: i
     if first < 0 || last < first || last >= state.page_count { return Err("인쇄 페이지 범위를 확인하세요".into()); }
     let bytes = annotations::serialize_document(state.doc,None)?;
     let copy = annotations::PdfDocument::from_bytes(&bytes)?;
-    annotations::write_overlays(copy.0,&state.overlays)?;
+    state.write_edits(copy.0)?;
     let name = to_wstring(&state.file_name);
     let target = output.map(to_wstring);
     let info = DocInfo { size: size_of::<DocInfo>() as i32, name: name.as_ptr(), output: target.as_ref().map_or(null(),|s|s.as_ptr()), datatype:null(),flags:0 };

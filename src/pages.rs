@@ -38,7 +38,7 @@ impl AppState {
         let Some(path)=save_custom_dialog(hwnd,"pages.pdf","PDF 문서 (*.pdf)\0*.pdf\0\0","pdf") else {return Err("페이지 작업을 취소했습니다".into())};
         let bytes=annotations::serialize_document(self.doc,None)?;
         let source=annotations::PdfDocument::from_bytes(&bytes)?;
-        annotations::write_overlays(source.0,&self.overlays)?;
+        self.write_edits(source.0)?;
         if action==IDM_ORG_SPLIT_PDF {
             let base=Path::new(&path);let stem=base.file_stem().and_then(|s|s.to_str()).unwrap_or("page");
             let targets:Vec<_>=pages.iter().map(|page|base.with_file_name(format!("{}-{:04}.pdf",stem,page+1))).collect();
