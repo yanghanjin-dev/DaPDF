@@ -173,7 +173,9 @@ fn pdf_open_render_search_edit_save_roundtrip() {
     unsafe {
         let page = FPDF_LoadPage(state.doc, 0);
         assert!(!page.is_null());
-        AppState::insert_pdf_text_object(state.doc, page, "Roundtrip marker", 72.0, 620.0, 14.0);
+        assert!(AppState::insert_pdf_text_object(state.doc, page, "Roundtrip marker", 72.0, 620.0, 14.0));
+        assert!(AppState::insert_pdf_text_object(state.doc, page, "한글 삽입 확인 ABC", 72.0, 590.0, 14.0));
+        assert!(AppState::insert_pdf_text_object(state.doc, page, "두 번째 한글 줄", 72.0, 560.0, 14.0));
         assert_ne!(FPDFPage_GenerateContent(page), 0);
         FPDF_ClosePage(page);
         let blank = FPDFPage_New(state.doc, 2, 595.0, 842.0);
@@ -189,7 +191,13 @@ fn pdf_open_render_search_edit_save_roundtrip() {
         let mut reopened = AppState::new();
         reopened.load_file(path.to_str().unwrap()).unwrap();
         assert_eq!(reopened.page_count, 3);
-        assert!(reopened.extract_page_text_at(0).unwrap().contains("Roundtrip marker"));
+        let reopened_text = reopened.extract_page_text_at(0).unwrap();
+        assert!(reopened_text.contains("Roundtrip marker"));
+        assert!(reopened_text.contains("한글 삽입 확인 ABC"));
+        assert!(reopened_text.contains("두 번째 한글 줄"));
+        let saved = fs::read(&path).unwrap();
+        let embedded_fonts = saved.windows(b"/FontFile2".len()).filter(|w| *w == b"/FontFile2").count();
+        assert_eq!(embedded_fonts, 1, "Korean font should be embedded once per document");
         let previous_path = reopened.current_path.clone();
         assert!(reopened.save_pdf_to_path(output.to_str().unwrap(), None).is_err());
         assert_eq!(reopened.current_path, previous_path);

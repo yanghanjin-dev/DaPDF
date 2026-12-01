@@ -20,6 +20,7 @@ mod pages;
 mod conversion;
 mod ime;
 mod watermark_dialog;
+mod fonts;
 
 use windows_sys::Win32::{
     Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
@@ -354,7 +355,8 @@ extern "C" {
         size: c_int,
         password: *const c_char,
     ) -> *mut c_void;
-    fn FPDF_CloseDocument(document: *mut c_void);
+    #[link_name = "FPDF_CloseDocument"]
+    fn FPDF_CloseDocument_raw(document: *mut c_void);
     fn FPDF_GetPageCount(document: *mut c_void) -> c_int;
     fn FPDF_LoadPage(document: *mut c_void, page_index: c_int) -> *mut c_void;
     fn FPDF_ClosePage(page: *mut c_void);
@@ -492,6 +494,16 @@ extern "C" {
     fn FPDFPage_InsertObject(page: *mut c_void, page_obj: *mut c_void);
     fn FPDFPage_GenerateContent(page: *mut c_void) -> c_int;
     fn FPDFText_SetText(text_object: *mut c_void, text: *const c_ushort) -> c_int;
+    fn FPDFText_LoadFont(
+        document: *mut c_void,
+        data: *const u8,
+        size: u32,
+        font_type: c_int,
+        cid: c_int,
+    ) -> *mut c_void;
+    fn FPDFFont_Close(font: *mut c_void);
+    fn FPDFPageObj_NewTextObj(document: *mut c_void, font: *const c_char, font_size: c_float) -> *mut c_void;
+    fn FPDFPageObj_CreateTextObj(document: *mut c_void, font: *mut c_void, font_size: c_float) -> *mut c_void;
     fn FPDFPageObj_Transform(
         page_object: *mut c_void,
         a: c_double,
@@ -1161,7 +1173,7 @@ impl AppState {
             if !page.is_null() {
                 for (i, line) in clip_text.lines().take(45).enumerate() {
                     let y_pos = 790.0 - (i as f64) * 16.0;
-                    Self::insert_pdf_text_object(self.doc, page, line, 40.0, y_pos, 11.0);
+                    let _ = Self::insert_pdf_text_object(self.doc, page, line, 40.0, y_pos, 11.0);
                 }
                 FPDFPage_GenerateContent(page);
                 FPDF_ClosePage(page);
@@ -1172,29 +1184,26 @@ impl AppState {
         self.refresh_view(hwnd, true);
     }
 
-    unsafe fn insert_pdf_text_object(doc: *mut c_void, page: *mut c_void, text: &str, x: f64, y: f64, size: f32) {
-        let Ok(font_name) = CString::new("Helvetica") else { return };
-        let dll_name = to_wstring("pdfium.dll");
-        let hmod = GetModuleHandleW(dll_name.as_ptr());
-        if hmod.is_null() {
-            return;
+    /// Inserts `text` as a PDF text object. Non-ASCII text (e.g. Korean) uses an
+    /// embedded Unicode font; returns false if that font was unavailable and the
+    /// text had to fall back to Helvetica, which cannot show those characters.
+    unsafe fn insert_pdf_text_object(doc: *mut c_void, page: *mut c_void, text: &str, x: f64, y: f64, size: f32) -> bool {
+        let needs_unicode = fonts::needs_unicode_font(text);
+        let unicode_font = if needs_unicode { fonts::unicode_font_for(doc) } else { null_mut() };
+        let text_obj = if !unicode_font.is_null() {
+            FPDFPageObj_CreateTextObj(doc, unicode_font, size)
+        } else {
+            FPDFPageObj_NewTextObj(doc, b"Helvetica\0".as_ptr() as *const c_char, size)
+        };
+        if text_obj.is_null() {
+            return false;
         }
-        type CreateTextObjFn = unsafe extern "C" fn(*mut c_void, *const c_char, c_float) -> *mut c_void;
-        let sym1 = CString::new("FPDFPageObj_NewTextObj").unwrap();
-        let sym2 = CString::new("FPDFPageObj_CreateNewTextObj").unwrap();
-        let proc = GetProcAddress(hmod, sym1.as_ptr() as *const u8)
-            .or_else(|| GetProcAddress(hmod, sym2.as_ptr() as *const u8));
-        if let Some(f) = proc {
-            let create_fn: CreateTextObjFn = std::mem::transmute(f);
-            let text_obj = create_fn(doc, font_name.as_ptr(), size);
-            if !text_obj.is_null() {
-                let wide = to_wstring(text);
-                FPDFText_SetText(text_obj, wide.as_ptr());
-                FPDFPageObj_SetFillColor(text_obj, 20, 20, 20, 255);
-                FPDFPageObj_Transform(text_obj, 1.0, 0.0, 0.0, 1.0, x, y);
-                FPDFPage_InsertObject(page, text_obj);
-            }
-        }
+        let wide = to_wstring(text);
+        FPDFText_SetText(text_obj, wide.as_ptr());
+        FPDFPageObj_SetFillColor(text_obj, 20, 20, 20, 255);
+        FPDFPageObj_Transform(text_obj, 1.0, 0.0, 0.0, 1.0, x, y);
+        FPDFPage_InsertObject(page, text_obj);
+        !needs_unicode || !unicode_font.is_null()
     }
 
     fn save_pdf_to_path(&mut self, path: &str, version: Option<i32>) -> Result<(), String> {
@@ -1443,7 +1452,7 @@ impl AppState {
                     if matches!(ov.kind, OverlayKind::FormText | OverlayKind::FormDropdown) && !ov.label.is_empty() {
                         let tx = (ov.x1.min(ov.x2) as f64) * (w as f64) + 4.0;
                         let ty = (1.0 - ov.y1.max(ov.y2) as f64) * (h as f64) + 6.0;
-                        Self::insert_pdf_text_object(self.doc, page, &ov.label, tx, ty, 11.0);
+                        let _ = Self::insert_pdf_text_object(self.doc, page, &ov.label, tx, ty, 11.0);
                     }
                 }
                 let dll_name = to_wstring("pdfium.dll");
@@ -3321,6 +3330,13 @@ fn update_window_title(hwnd: HWND, state: &AppState) {
     unsafe { SetWindowTextW(hwnd, w_title.as_ptr()) };
 }
 
+/// Closes a PDFium document after releasing fonts DaPDF loaded into it.
+#[allow(non_snake_case)]
+unsafe fn FPDF_CloseDocument(document: *mut c_void) {
+    fonts::release_document_fonts(document);
+    FPDF_CloseDocument_raw(document);
+}
+
 fn to_wstring(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -4462,7 +4478,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                                         let page = FPDF_LoadPage(state.doc, state.current_page);
                                         if !page.is_null() {
                                             let h = FPDF_GetPageHeight(page);
-                                            AppState::insert_pdf_text_object(state.doc, page, &txt, 60.0, h - 80.0, 14.0);
+                                            if !AppState::insert_pdf_text_object(state.doc, page, &txt, 60.0, h - 80.0, 14.0) {
+                                                state.status_msg = Some("한글 글꼴(맑은 고딕)을 찾지 못해 일부 문자가 표시되지 않을 수 있습니다".to_string());
+                                            }
                                             FPDFPage_GenerateContent(page);
                                             FPDF_ClosePage(page);
                                         }
