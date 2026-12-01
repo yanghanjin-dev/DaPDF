@@ -1,0 +1,68 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Windows x64 build & test
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable, x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Test executables in target/debug/deps must find pdfium.dll at run time,
+      # same as release.ps1 does locally.
+      - name: Add PDFium to PATH
+        shell: pwsh
+        run: Add-Content -Path $env:GITHUB_PATH -Value "$env:GITHUB_WORKSPACE\vendor\bin"
+
+      - name: Check VERSION matches Cargo.toml
+        shell: pwsh
+        run: |
+          $v = (Get-Content -LiteralPath 'VERSION' -Raw).Trim()
+          $cargo = Get-Content -LiteralPath 'Cargo.toml' -Raw
+          if ($cargo -notmatch ('(?m)^version\s*=\s*"' + [regex]::Escape($v) + '"')) {
+            throw "VERSION ($v) and Cargo.toml version differ."
+          }
+
+      - name: cargo test
+        run: cargo test
+
+      - name: cargo build --release
+        run: cargo build --release
+
+      - name: Stage portable build
+        shell: pwsh
+        run: |
+          $stage = 'ci-dist'
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item 'target\release\dapdf.exe' (Join-Path $stage 'DaPDF.exe')
+          Copy-Item 'vendor\bin\pdfium.dll', 'README.md', 'VERSION' $stage
+          Copy-Item 'vendor\LICENSE' (Join-Path $stage 'LICENSE-PDFium.txt')
+          Copy-Item 'vendor\licenses' (Join-Path $stage 'licenses') -Recurse
+
+      - name: Upload DaPDF build
+        uses: actions/upload-artifact@v4
+        with:
+          name: DaPDF-${{ github.sha }}-win-x64
+          path: ci-dist/
+          retention-days: 14
