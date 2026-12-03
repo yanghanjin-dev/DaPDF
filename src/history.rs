@@ -59,7 +59,7 @@ impl AppState {
         let target=loop { match stack.pop() { Some(snapshot) if snapshot!=current=>break Some(snapshot),Some(_)=>continue,None=>break None } };
         let Some(target)=target else { self.status_msg=Some("되돌릴 편집이 없습니다".into()); return };
         let bytes=(*target.native).clone();
-        let loaded=unsafe { annotations::PdfDocument::from_bytes(&bytes) };
+        let loaded=unsafe { annotations::PdfDocument::from_bytes_with(&bytes,self.password.as_deref()) };
         let Ok(loaded)=loaded else { self.status_msg=Some("편집 이력 복원 실패".into());return };
         if redo { self.history.undo.push(current); } else { self.history.redo.push(current); }
         self.history.redo_base=Some(target.clone());

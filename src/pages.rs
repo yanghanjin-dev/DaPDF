@@ -28,7 +28,7 @@ impl AppState {
         if sorted!=(0..self.page_count).collect::<Vec<_>>() {return Err("전체 페이지를 중복·누락 없이 입력하세요".into());}
         // Moving pages inside a copy keeps bookmarks, links, forms and metadata.
         let bytes=unsafe {annotations::serialize_document(self.doc,None)?};
-        let doc=unsafe {annotations::PdfDocument::from_bytes(&bytes)?};
+        let doc=unsafe {annotations::PdfDocument::from_bytes_with(&bytes,self.password.as_deref())?};
         if unsafe {FPDF_MovePages(doc.0,pages.as_ptr(),pages.len() as c_ulong,0)}==0 {return Err("페이지 순서 변경 실패".into());}
         if !self.record_edit() {return Err("편집 이력 저장 실패".into());}
         let mut inverse=vec![0;pages.len()];
@@ -42,6 +42,7 @@ impl AppState {
     pub(super) unsafe fn apply_page_operation(&mut self,hwnd:HWND,action:u16)->Result<(),String> {
         let pages=parse_range(&self.goto_input,self.page_count)?;
         if action==IDM_ORG_REORDER {self.reorder_pages(&pages)?;self.refresh_view(hwnd,true);return Ok(());}
+        if !self.confirm_unprotected(hwnd) {return Err("페이지 작업을 취소했습니다".into());}
         let Some(path)=save_custom_dialog(hwnd,"pages.pdf","PDF 문서 (*.pdf)\0*.pdf\0\0","pdf") else {return Err("페이지 작업을 취소했습니다".into())};
         let source=self.export_copy()?;
         if action==IDM_ORG_SPLIT_PDF {

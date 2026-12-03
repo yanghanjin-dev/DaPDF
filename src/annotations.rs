@@ -12,7 +12,13 @@ pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(),String> {
         file.write_all(bytes).map_err(|e|e.to_string())?; file.sync_all().map_err(|e|e.to_string())?; drop(file);
         let source:Vec<u16>=temporary.as_os_str().encode_wide().chain(Some(0)).collect();
         let dest:Vec<u16>=path.as_os_str().encode_wide().chain(Some(0)).collect();
-        if unsafe { MoveFileExW(source.as_ptr(),dest.as_ptr(),1|8) }==0 { return Err(std::io::Error::last_os_error().to_string()); }
+        // Sync clients and virus scanners hold a fresh file for a moment.
+        for attempt in 0.. {
+            if unsafe { MoveFileExW(source.as_ptr(),dest.as_ptr(),1|8) }!=0 { break; }
+            let err=std::io::Error::last_os_error();
+            if attempt==10 || path.is_dir() || !matches!(err.raw_os_error(),Some(5|32)) { return Err(err.to_string()); }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         Ok(())
     })();
     if result.is_err() { let _=fs::remove_file(temporary); }
@@ -48,9 +54,10 @@ extern "C" {
 
 pub(super) struct PdfDocument(pub *mut c_void);
 impl PdfDocument {
-    pub unsafe fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+    pub unsafe fn from_bytes(bytes: &[u8]) -> Result<Self, String> { Self::from_bytes_with(bytes, None) }
+    pub unsafe fn from_bytes_with(bytes: &[u8], password: Option<&CStr>) -> Result<Self, String> {
         let size = c_int::try_from(bytes.len()).map_err(|_| "PDF가 너무 큽니다")?;
-        let doc = FPDF_LoadMemDocument(bytes.as_ptr() as *const c_void, size, null());
+        let doc = FPDF_LoadMemDocument(bytes.as_ptr() as *const c_void, size, password.map_or(null(), |p| p.as_ptr()));
         if doc.is_null() { Err("PDF 사본 생성 실패".into()) } else { Ok(Self(doc)) }
     }
 }
@@ -150,6 +157,29 @@ fn decode(value: &str, page: i32) -> Option<UserOverlay> {
     Some(UserOverlay { page_index: page, kind, x1: numbers[0], y1: numbers[1], x2: numbers[2], y2: numbers[3], points, label: String::new(), checked: false, highlight_color, pencil_style })
 }
 
+// Older versions stored highlights and strokes in PDF coordinates. Both forms
+// agree except on rotated or cropped pages, which are marked with "5".
+unsafe fn encode_for(page: &bake::Page, overlay: &UserOverlay) -> String {
+    if page.is_plain() { encode(overlay) } else { format!("5;{}", encode(overlay)) }
+}
+unsafe fn decode_for(page: &bake::Page, value: &str, index: i32) -> Option<UserOverlay> {
+    if let Some(current) = value.strip_prefix("5;") { return decode(current, index); }
+    let mut overlay = decode(value, index)?;
+    if !page.is_plain() && matches!(overlay.kind, OverlayKind::Highlight | OverlayKind::AreaHighlight
+        | OverlayKind::Pencil | OverlayKind::FreehandHighlight) {
+        let (w, h) = page.size();
+        let convert = |x: f64, y: f64| {
+            let (x, y) = page.to_displayed(x * w, (1.0 - y) * h);
+            (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0))
+        };
+        let (a, b) = (convert(overlay.x1, overlay.y1), convert(overlay.x2, overlay.y2));
+        (overlay.x1, overlay.x2) = (a.0.min(b.0), a.0.max(b.0));
+        (overlay.y1, overlay.y2) = (a.1.min(b.1), a.1.max(b.1));
+        for point in &mut overlay.points { *point = convert(point.0, point.1); }
+    }
+    Some(overlay)
+}
+
 pub(super) unsafe fn write_overlays(doc: *mut c_void, overlays: &[UserOverlay]) -> Result<(), String> {
     // Signatures and redactions are part of the page; AppState::export_copy adds them.
     if overlays.iter().any(|overlay| subtype(overlay.kind).is_none()
@@ -160,16 +190,14 @@ pub(super) unsafe fn write_overlays(doc: *mut c_void, overlays: &[UserOverlay]) 
         let Some(kind) = subtype(overlay.kind) else { continue };
         let page = FPDF_LoadPage(doc, overlay.page_index);
         if page.is_null() { return Err("주석 페이지를 열 수 없습니다".into()); }
-        let result = if kind == 13 { write_form(doc, page, overlay) } else { write_annotation(page, overlay, kind) };
-        FPDF_ClosePage(page);
-        result?;
+        let page = bake::Page(page);
+        if kind == 13 { write_form(doc, &page, overlay)?; } else { write_annotation(&page, overlay, kind)?; }
     }
     Ok(())
 }
 // Saved as a visible stamp plus private editing data, so a reopened file can
 // still be edited here while other readers show the entered value.
-unsafe fn write_form(doc: *mut c_void, raw: *mut c_void, overlay: &UserOverlay) -> Result<(), String> {
-    let page = std::mem::ManuallyDrop::new(bake::Page(raw));
+unsafe fn write_form(doc: *mut c_void, page: &bake::Page, overlay: &UserOverlay) -> Result<(), String> {
     let (w, h) = page.size();
     let (x, y) = (overlay.x1.min(overlay.x2) + 4.0 / w, overlay.y1.min(overlay.y2) + 4.0 / h);
     let text = match overlay.kind {
@@ -188,7 +216,7 @@ unsafe fn write_form(doc: *mut c_void, raw: *mut c_void, overlay: &UserOverlay) 
     let low = |v: [f32; 4]| v.into_iter().fold(f32::INFINITY, f32::min);
     let high = |v: [f32; 4]| v.into_iter().fold(f32::NEG_INFINITY, f32::max);
     let rect = PdfRectF { left: low(xs), top: high(ys), right: high(xs), bottom: low(ys) };
-    let annot = FPDFPage_CreateAnnot(raw, 13);
+    let annot = FPDFPage_CreateAnnot(page.0, 13);
     if annot.is_null() { return Err("양식 저장 실패".into()); }
     let result = (|| {
         if FPDFAnnot_SetRect(annot, &rect) == 0 { return Err("양식 위치 저장 실패".to_string()); }
@@ -196,7 +224,7 @@ unsafe fn write_form(doc: *mut c_void, raw: *mut c_void, overlay: &UserOverlay) 
             let object = bake::image_object(doc, image.width, image.height, &image.pixels, &m)?;
             if FPDFAnnot_AppendObject(annot, object) == 0 { return Err("양식 값 저장 실패".into()); }
         }
-        if FPDFAnnot_SetStringValue(annot, b"DaPDFOverlayV1\0".as_ptr() as _, to_wstring(&encode(overlay)).as_ptr()) == 0 {
+        if FPDFAnnot_SetStringValue(annot, b"DaPDFOverlayV1\0".as_ptr() as _, to_wstring(&encode_for(page, overlay)).as_ptr()) == 0 {
             return Err("양식 편집 정보 저장 실패".into());
         }
         FPDFAnnot_SetStringValue(annot, b"T\0".as_ptr() as _, to_wstring("DaPDF").as_ptr());
@@ -207,18 +235,17 @@ unsafe fn write_form(doc: *mut c_void, raw: *mut c_void, overlay: &UserOverlay) 
     FPDFPage_CloseAnnot(annot);
     result
 }
-unsafe fn write_annotation(page: *mut c_void, overlay: &UserOverlay, kind: i32) -> Result<(), String> {
-    let annot = FPDFPage_CreateAnnot(page, kind);
+unsafe fn write_annotation(page: &bake::Page, overlay: &UserOverlay, kind: i32) -> Result<(), String> {
+    let annot = FPDFPage_CreateAnnot(page.0, kind);
     if annot.is_null() { return Err("PDF 주석 생성 실패".into()); }
     let result = (|| {
-        let (width, height) = (FPDF_GetPageWidth(page) as f32, FPDF_GetPageHeight(page) as f32);
-        let mut xs = vec![overlay.x1, overlay.x2];
-        let mut ys = vec![overlay.y1, overlay.y2];
-        for (x, y) in &overlay.points { xs.push(*x); ys.push(*y); }
-        let left = xs.iter().copied().fold(f64::INFINITY, f64::min) as f32 * width;
-        let right = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max) as f32 * width;
-        let top = (1.0 - ys.iter().copied().fold(f64::INFINITY, f64::min)) as f32 * height;
-        let bottom = (1.0 - ys.iter().copied().fold(f64::NEG_INFINITY, f64::max)) as f32 * height;
+        let corners = [(overlay.x1, overlay.y1), (overlay.x2, overlay.y1), (overlay.x1, overlay.y2), (overlay.x2, overlay.y2)]
+            .map(|(x, y)| page.to_page(x, y));
+        let inked: Vec<_> = overlay.points.iter().map(|&(x, y)| page.to_page(x, y)).collect();
+        let extent = |pick: fn(&(f64, f64)) -> f64| corners.iter().chain(&inked).map(pick)
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), value| (low.min(value), high.max(value)));
+        let ((left, right), (bottom, top)) = (extent(|p| p.0), extent(|p| p.1));
+        let (left, right, bottom, top) = (left as f32, right as f32, bottom as f32, top as f32);
         let ink_width = f32::from(overlay.pencil_style.half_points) / 2.0;
         let padding = if kind == 15 { (ink_width / 2.0).max(1.0) } else { 1.0 };
         let rect = PdfRectF { left: left - padding, top: top + padding, right: right + padding, bottom: bottom - padding };
@@ -233,14 +260,18 @@ unsafe fn write_annotation(page: *mut c_void, overlay: &UserOverlay, kind: i32) 
         } else { (35, 80, 210, 255) };
         if FPDFAnnot_SetColor(annot, 0, r, g, b, a) == 0 { return Err("주석 색상 설정 실패".into()); }
         if kind == 15 {
-            let points: Vec<_> = overlay.points.iter().map(|(x,y)| PdfPointF { x: *x as f32 * width, y: (1.0 - *y) as f32 * height }).collect();
+            let points: Vec<_> = inked.iter().map(|&(x, y)| PdfPointF { x: x as f32, y: y as f32 }).collect();
             if points.len() < 2 || FPDFAnnot_AddInkStroke(annot, points.as_ptr(), points.len()) < 0 { return Err("연필 주석 저장 실패".into()); }
             if FPDFAnnot_SetBorder(annot, 0.0, 0.0, ink_width) == 0 { return Err("연필 두께 저장 실패".into()); }
         } else {
-            let quad = PdfQuad { values: [left, top, right, top, left, bottom, right, bottom] };
+            let mut quad = PdfQuad { values: [0.0; 8] };
+            for (target, corner) in quad.values.chunks_exact_mut(2).zip(corners) {
+                target[0] = corner.0 as f32;
+                target[1] = corner.1 as f32;
+            }
             if FPDFAnnot_AppendAttachmentPoints(annot, &quad) == 0 { return Err("텍스트 주석 위치 저장 실패".into()); }
         }
-        if FPDFAnnot_SetStringValue(annot, b"DaPDFOverlayV1\0".as_ptr() as _, to_wstring(&encode(overlay)).as_ptr()) == 0 {
+        if FPDFAnnot_SetStringValue(annot, b"DaPDFOverlayV1\0".as_ptr() as _, to_wstring(&encode_for(page, overlay)).as_ptr()) == 0 {
             return Err("주석 편집 정보 저장 실패".into());
         }
         FPDFAnnot_SetStringValue(annot, b"T\0".as_ptr() as _, to_wstring("DaPDF").as_ptr());
@@ -256,22 +287,22 @@ pub(super) unsafe fn take_managed_overlays(doc: *mut c_void) -> Vec<UserOverlay>
     for index in 0..FPDF_GetPageCount(doc) {
         let page = FPDF_LoadPage(doc, index);
         if page.is_null() { continue; }
-        for i in (0..FPDFPage_GetAnnotCount(page)).rev() {
-            let annot = FPDFPage_GetAnnot(page, i);
+        let page = bake::Page(page);
+        for i in (0..FPDFPage_GetAnnotCount(page.0)).rev() {
+            let annot = FPDFPage_GetAnnot(page.0, i);
             if annot.is_null() { continue; }
             let key = b"DaPDFOverlayV1\0".as_ptr() as *const c_char;
             let size = FPDFAnnot_GetStringValue(annot, key, null_mut(), 0);
             let value = if size > 2 && size <= 8_000_000 {
                 let mut text = vec![0u16; (size as usize + 1) / 2];
                 let written = FPDFAnnot_GetStringValue(annot, key, text.as_mut_ptr(), size);
-                if written == size { decode(&String::from_utf16_lossy(&text[..text.len().saturating_sub(1)]), index) } else { None }
+                if written == size { decode_for(&page, &String::from_utf16_lossy(&text[..text.len().saturating_sub(1)]), index) } else { None }
             } else { None };
             FPDFPage_CloseAnnot(annot);
             if let Some(value) = value {
-                if FPDFPage_RemoveAnnot(page, i) != 0 { overlays.push(value); }
+                if FPDFPage_RemoveAnnot(page.0, i) != 0 { overlays.push(value); }
             }
         }
-        FPDF_ClosePage(page);
     }
     overlays.reverse();
     overlays

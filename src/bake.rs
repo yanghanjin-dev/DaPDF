@@ -32,8 +32,8 @@ extern "C" {
 /// PDFium reads from `bytes` until the document closes; fields drop in order.
 pub(super) struct Export { doc: PdfDocument, _bytes: Vec<u8> }
 impl Export {
-    unsafe fn load(bytes: Vec<u8>) -> Result<Self, String> {
-        Ok(Self { doc: PdfDocument::from_bytes(&bytes)?, _bytes: bytes })
+    unsafe fn load(bytes: Vec<u8>, password: Option<&CStr>) -> Result<Self, String> {
+        Ok(Self { doc: PdfDocument::from_bytes_with(&bytes, password)?, _bytes: bytes })
     }
     pub fn doc(&self) -> *mut c_void { self.doc.0 }
 }
@@ -53,11 +53,37 @@ impl Page {
         FPDF_DeviceToPage(self.0, 0, 0, N, N, 0, x * N, y * N, &mut px, &mut py);
         (px, py)
     }
+    unsafe fn basis(&self) -> [(f64, f64); 3] {
+        let (o, r, d) = (self.point(0, 0), self.point(1, 0), self.point(0, 1));
+        [o, (r.0 - o.0, r.1 - o.1), (d.0 - o.0, d.1 - o.1)]
+    }
+    /// Displayed position (0..1 from the top-left corner) to PDF coordinates.
+    pub unsafe fn to_page(&self, x: f64, y: f64) -> (f64, f64) {
+        let [o, u, v] = self.basis();
+        (o.0 + u.0 * x + v.0 * y, o.1 + u.1 * x + v.1 * y)
+    }
+    /// PDF coordinates to the displayed position.
+    pub unsafe fn to_displayed(&self, px: f64, py: f64) -> (f64, f64) {
+        let [o, u, v] = self.basis();
+        let det = u.0 * v.1 - u.1 * v.0;
+        if det == 0.0 { return (0.0, 0.0); }
+        let (dx, dy) = (px - o.0, py - o.1);
+        ((dx * v.1 - dy * v.0) / det, (u.0 * dy - u.1 * dx) / det)
+    }
+    /// A PDF rectangle as displayed x1, y1, x2, y2.
+    pub unsafe fn displayed_rect(&self, r: &PdfRect) -> [f64; 4] {
+        let (a, b) = (self.to_displayed(r.left, r.top), self.to_displayed(r.right, r.bottom));
+        [a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)]
+    }
+    /// Unrotated, and starting at the PDF origin.
+    pub unsafe fn is_plain(&self) -> bool {
+        let ([o, u, v], (w, h)) = (self.basis(), self.size());
+        let near = |a: f64, b: f64| (a - b).abs() < 0.01;
+        near(o.0, 0.0) && near(o.1, h) && near(u.0, w) && near(u.1, 0.0) && near(v.0, 0.0) && near(v.1, -h)
+    }
     /// Maps the unit square onto a rectangle of the displayed page.
     pub unsafe fn place(&self, x1: f64, y1: f64, x2: f64, y2: f64) -> Matrix {
-        let (o, r, d) = (self.point(0, 0), self.point(1, 0), self.point(0, 1));
-        let (ux, uy) = ((r.0 - o.0, r.1 - o.1), (d.0 - o.0, d.1 - o.1));
-        let at = |x: f64, y: f64| (o.0 + ux.0 * x + uy.0 * y, o.1 + ux.1 * x + uy.1 * y);
+        let at = |x: f64, y: f64| self.to_page(x, y);
         let (origin, right, up) = (at(x1, y2), at(x2, y2), at(x1, y1));
         Matrix {
             a: (right.0 - origin.0) as f32, b: (right.1 - origin.1) as f32,
@@ -65,7 +91,7 @@ impl Page {
             e: origin.0 as f32, f: origin.1 as f32,
         }
     }
-    unsafe fn finish(&self) -> Result<(), String> {
+    pub unsafe fn finish(&self) -> Result<(), String> {
         if FPDFPage_GenerateContent(self.0) == 0 { Err("페이지 내용 저장 실패".into()) } else { Ok(()) }
     }
 }
@@ -239,7 +265,7 @@ impl AppState {
     pub(super) fn export_copy(&self) -> Result<Export, String> {
         if self.doc.is_null() { return Err("열려 있는 문서가 없습니다.".into()); }
         unsafe {
-            let copy = Export::load(annotations::serialize_document(self.doc, None)?)?;
+            let copy = Export::load(annotations::serialize_document(self.doc, None)?, self.password.as_deref())?;
             let doc = copy.doc();
             let watermark = self.watermark_text.as_deref();
             if self.watermark_settings.behind {
@@ -269,7 +295,7 @@ impl AppState {
                 redact_page(doc, index, &boxes)?;
             }
             // Reloading drops objects that the replaced pages no longer use.
-            Export::load(annotations::serialize_document(doc, None)?)
+            Export::load(annotations::serialize_document(doc, None)?, self.password.as_deref())
         }
     }
 }

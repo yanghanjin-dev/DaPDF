@@ -226,6 +226,10 @@ fn pdf_open_render_search_edit_save_roundtrip() {
     check_a4_reference_zoom();
     check_highlight_drag();
     check_save_stability();
+    check_text_insertion();
+    unsafe { text_edit::check_roundtrip(); }
+    check_protected_documents();
+    check_view_geometry();
     let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/regression-output");
     fs::create_dir_all(&output).unwrap();
     let mut state = AppState::new();
@@ -296,11 +300,9 @@ fn pdf_open_render_search_edit_save_roundtrip() {
     let reduced = state.get_or_render_thumbnail(0).unwrap();
     assert!(reduced.width <= 160);
     unsafe {
-        let page = FPDF_LoadPage(state.doc, 0);
-        assert!(!page.is_null());
-        AppState::insert_pdf_text_object(state.doc, page, "Roundtrip marker", 72.0, 620.0, 14.0);
-        assert_ne!(FPDFPage_GenerateContent(page), 0);
-        FPDF_ClosePage(page);
+        let page = bake::Page::load(state.doc, 0).unwrap();
+        text::insert(state.doc, &page, &[("Roundtrip marker", 72.0, 172.0)], 14.0).unwrap();
+        drop(page);
         let blank = FPDFPage_New(state.doc, 2, 595.0, 842.0);
         assert!(!blank.is_null());
         assert_ne!(FPDFPage_GenerateContent(blank), 0);
@@ -598,6 +600,7 @@ fn pixel(image: &(i32, i32, Vec<u8>), x: f64, y: f64) -> [u8; 3] {
 fn check_save_stability() {
     let source = concat!(env!("CARGO_MANIFEST_DIR"), "/test-한글.pdf");
     let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/regression-output");
+    fs::create_dir_all(&output).unwrap();
     let path = output.join("stage1.pdf");
     let path = path.to_str().unwrap();
     let open = |file: &str| { let mut state = AppState::new(); state.load_file(file).unwrap(); state };
@@ -729,4 +732,271 @@ fn bookmarked_pdf() -> Vec<u8> {
     for offset in offsets { pdf.push_str(&format!("{offset:010} 00000 n \n")); }
     pdf.push_str(&format!("trailer\n<</Size 10/Root 1 0 R/Info 9 0 R>>\nstartxref\n{xref}\n%%EOF\n"));
     pdf.into_bytes()
+}
+
+fn dark_pixels(image: &(i32, i32, Vec<u8>), x: std::ops::Range<f64>, y: std::ops::Range<f64>) -> usize {
+    let (w, h) = (image.0 as usize, image.1 as usize);
+    (0..h).filter(|&py| y.contains(&(py as f64 / h as f64)))
+        .flat_map(|py| (0..w).filter(|&px| x.contains(&(px as f64 / w as f64))).map(move |px| (py * w + px) * 4).collect::<Vec<_>>())
+        .filter(|&at| image.2[at] < 128).count()
+}
+
+fn check_text_insertion() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/regression-output/korean.pdf");
+    let path = path.to_str().unwrap();
+    for rotation in 0..4 {
+        for cropped in [false, true] {
+            let mut state = AppState::new();
+            unsafe {
+                state.doc = FPDF_CreateNewDocument();
+                let page = bake::Page(FPDFPage_New(state.doc, 0, 600.0, 800.0));
+                FPDFPage_SetRotation(page.0, rotation);
+                if cropped { FPDFPage_SetCropBox(page.0, 50.0, 60.0, 550.0, 740.0); }
+            }
+            state.page_count = 1;
+            unsafe {
+                let page = bake::Page::load(state.doc, 0).unwrap();
+                text::insert(state.doc, &page, &[("한글 삽입 Test 123 뷁€", 60.0, 80.0)], 14.0).unwrap();
+            }
+            state.save_pdf_to_path(path, None).unwrap();
+            assert!(fs::metadata(path).unwrap().len() < 60_000, "font is reduced to the used characters");
+            let mut saved = AppState::new();
+            saved.load_file(path).unwrap();
+            let text = saved.extract_page_text_at(0).unwrap();
+            assert!(text.contains("한글 삽입 Test 123 뷁€"), "{text:?}");
+            let image = unsafe { raster(saved.doc, 0) };
+            let (w, h) = (f64::from(image.0), f64::from(image.1));
+            let inside = dark_pixels(&image, 58.0 / w..260.0 / w, 62.0 / h..88.0 / h);
+            assert!(inside > 150, "visible, rotation {rotation}: {inside}");
+            assert_eq!(inside, dark_pixels(&image, 0.0..1.0, 0.0..1.0), "nothing elsewhere, rotation {rotation}");
+            // Characters must differ, unlike a row of empty boxes.
+            let glyph = |n: f64| dark_pixels(&image, (60.0 + n * 14.0) / w..(74.0 + n * 14.0) / w, 62.0 / h..88.0 / h);
+            assert_ne!(glyph(0.0), glyph(1.0));
+        }
+    }
+    unsafe {
+        let doc = annotations::PdfDocument(FPDF_CreateNewDocument());
+        let page = bake::Page(FPDFPage_New(doc.0, 0, 600.0, 800.0));
+        assert!(text::insert(doc.0, &page, &[("그림 😀", 60.0, 80.0)], 14.0).is_err(), "never inserts broken text");
+        assert!(text::insert(doc.0, &page, &[("", 60.0, 80.0), ("plain\ttext", 60.0, 100.0)], 14.0).is_ok());
+    }
+}
+
+fn check_protected_documents() {
+    let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/regression-output");
+    for name in ["rc4", "aes128", "aes256"] {
+        let source = format!("{}/src/testdata/encrypted-{name}.pdf", env!("CARGO_MANIFEST_DIR"));
+        let path = output.join(format!("protected-{name}.pdf"));
+        let path = path.to_str().unwrap();
+        for password in ["user-pw", "owner-pw"] {
+            let pw = |text: &str| Some(CString::new(text).unwrap());
+            let mut state = AppState::new();
+            assert!(matches!(state.load_file_with(&source, None), Err(password::OpenError::Password)));
+            assert!(matches!(state.load_file_with(&source, pw("wrong")), Err(password::OpenError::Password)));
+            assert!(state.doc.is_null(), "a failed attempt changes nothing");
+            assert!(state.load_file_with(&source, pw(password)).is_ok());
+            assert!(state.is_protected());
+            assert!(state.extract_page_text_at(0).unwrap().contains("Rendering"));
+
+            assert!(state.record_edit());
+            state.history.native_cache = None;
+            unsafe {
+                let page = bake::Page::load(state.doc, 0).unwrap();
+                text::insert(state.doc, &page, &[("암호 문서", 60.0, 80.0)], 14.0).unwrap();
+            }
+            state.overlays.push(sample_overlay(OverlayKind::Highlight, [0.2, 0.5, 0.4, 0.55], ""));
+            state.undo_redo(false);
+            assert!(!state.extract_page_text_at(0).unwrap().contains("암호"));
+            state.undo_redo(true);
+            assert!(state.extract_page_text_at(0).unwrap().contains("암호 문서"), "undo works on protected files");
+            state.reorder_pages(&[1, 0]).unwrap();
+            state.save_pdf_to_path(path, None).unwrap();
+
+            // The saved file keeps its protection, for both passwords.
+            let mut saved = AppState::new();
+            assert!(matches!(saved.load_file_with(path, None), Err(password::OpenError::Password)), "{name}");
+            for again in ["user-pw", "owner-pw"] {
+                let mut saved = AppState::new();
+                let opened = saved.load_file_with(path, pw(again)).is_ok();
+                println!("{name}: opened by {password}, saved copy opens by {again}: {opened}");
+                if again == password {
+                    assert!(opened);
+                    assert!(saved.extract_page_text_at(1).unwrap().contains("암호 문서"));
+                    assert_eq!(saved.overlays.len(), 1);
+                }
+            }
+            state.overlays.push(sample_overlay(OverlayKind::Redaction, [0.0, 0.0, 1.0, 0.4], ""));
+            state.save_pdf_to_path(path, None).unwrap();
+            let mut saved = AppState::new();
+            assert!(matches!(saved.load_file_with(path, None), Err(password::OpenError::Password)));
+            assert!(saved.load_file_with(path, pw(password)).is_ok());
+            state.try_flatten(0).unwrap();
+            assert!(state.extract_page_text_at(1).unwrap().contains("암호 문서"));
+        }
+    }
+    let damaged = output.join("damaged.pdf");
+    fs::write(&damaged, b"not a pdf").unwrap();
+    assert!(matches!(AppState::new().load_file_with(damaged.to_str().unwrap(), None), Err(password::OpenError::Other(_))));
+}
+
+// What the window would show: the page bitmap with every overlay on top.
+unsafe fn screen(state: &mut AppState, hwnd: HWND) -> (i32, i32, Vec<u8>) {
+    let (w, h) = (state.bmp_width, state.bmp_height);
+    let window = GetDC(hwnd);
+    let dc = CreateCompatibleDC(window);
+    let bitmap = CreateCompatibleBitmap(window, w, h);
+    let old = SelectObject(dc, bitmap as _);
+    let mut info: BITMAPINFO = zeroed();
+    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    StretchDIBits(dc, 0, 0, w, h, 0, 0, w, h, state.pixels.as_ptr() as _, &info, DIB_RGB_COLORS, SRCCOPY);
+    highlight::draw(dc, 0, 0, state);
+    pencil::draw(dc, 0, 0, state);
+    draw_page_overlays_and_guides(dc, 0, 0, w, h, state);
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    SelectObject(dc, old);
+    GetDIBits(dc, bitmap as _, 0, h as u32, pixels.as_mut_ptr() as _, &mut info, DIB_RGB_COLORS);
+    DeleteObject(bitmap as _);
+    DeleteDC(dc);
+    ReleaseDC(hwnd, window);
+    (w, h, pixels)
+}
+
+fn check_view_geometry() {
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        let hwnd = CreateWindowExW(0, to_wstring("STATIC").as_ptr(), to_wstring("").as_ptr(),
+            WS_OVERLAPPEDWINDOW, 0, 0, 1400, 1000, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/regression-output/geometry.pdf");
+        let path = path.to_str().unwrap();
+        // Left half red, right half blue: shows position and direction.
+        let mut picture = Vec::new();
+        for _ in 0..4 { picture.extend([[0u8, 0, 255, 255]; 4].concat()); picture.extend([[255u8, 0, 0, 255]; 4].concat()); }
+        for (spread, rotation, page_turn) in [(false, 0, 0), (false, 1, 0), (false, 2, 0), (false, 3, 0), (true, 0, 0), (true, 1, 0),
+            (true, 2, 0), (true, 3, 0), (false, 0, 1), (false, 1, 1), (true, 3, 3), (true, 0, 2)] {
+            let case = format!("spread {spread}, view {rotation}, page {page_turn}");
+            let mut state = AppState::new();
+            state.doc = FPDF_CreateNewDocument();
+            for index in 0..2 {
+                let page = bake::Page(FPDFPage_New(state.doc, index, 600.0, 800.0));
+                FPDFPage_SetRotation(page.0, page_turn);
+                text::insert(state.doc, &page, &[("Find me", 100.0, 300.0)], 20.0).unwrap();
+            }
+            state.page_count = 2;
+            state.spread_mode = spread;
+            state.rotation = rotation;
+            state.primary_screen_height = 900;
+            state.render_current_page(1400, 1000);
+            state.last_draw_x = 100;
+            state.last_draw_y = 70;
+            let target = i32::from(spread);
+            let at = |state: &AppState, x: f64, y: f64| {
+                let bounds = state.visible_pages()[target as usize].1;
+                let p = state.view_pixel(bounds, x, y);
+                (p.x, p.y)
+            };
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut state as *mut _ as isize);
+            let mouse = |msg, (x, y): (i32, i32)| wnd_proc(hwnd, msg, 0, (((y + 70) << 16) | (x + 100)) as LPARAM);
+            let drag = |from, to| { mouse(WM_LBUTTONDOWN, from); mouse(WM_MOUSEMOVE, to); mouse(WM_LBUTTONUP, to); };
+            let near = |o: &UserOverlay, want: [f64; 4]| [o.x1, o.y1, o.x2, o.y2].iter().zip(want).all(|(a, b)| (a - b).abs() < 0.006);
+
+            state.active_tool = ActiveTool::RedactBox;
+            drag(at(&state, 0.2, 0.1), at(&state, 0.4, 0.2));
+            let mark = state.overlays.last().unwrap();
+            assert_eq!(mark.page_index, target, "{case}");
+            assert!(near(mark, [0.2, 0.1, 0.4, 0.2]), "{case}: {} {} {} {}", mark.x1, mark.y1, mark.x2, mark.y2);
+
+            state.signatures.push(SignatureStampData { width: 8, height: 4, pm_bgra: picture.clone(), raw_bgra: picture.clone() });
+            state.active_sig_idx = Some(0);
+            state.active_tool = ActiveTool::PlaceSignature;
+            drag(at(&state, 0.5, 0.5), at(&state, 0.7, 0.6));
+            assert!(near(state.overlays.last().unwrap(), [0.5, 0.5, 0.7, 0.6]), "{case}");
+            drag(at(&state, 0.55, 0.55), at(&state, 0.65, 0.65)); // move
+            assert!(near(state.overlays.last().unwrap(), [0.6, 0.6, 0.8, 0.7]), "{case}");
+            drag(at(&state, 0.8, 0.7), at(&state, 0.9, 0.8)); // resize
+            assert!(near(state.overlays.last().unwrap(), [0.6, 0.6, 0.9, 0.8]), "{case}");
+
+            state.active_tool = ActiveTool::FormCheckBox;
+            drag(at(&state, 0.1, 0.8), at(&state, 0.15, 0.85));
+            assert_eq!(state.overlays.last().unwrap().page_index, target);
+            state.active_tool = ActiveTool::Pencil;
+            drag(at(&state, 0.1, 0.9), at(&state, 0.4, 0.95));
+            let stroke = state.overlays.last().unwrap();
+            assert!(stroke.page_index == target && near(stroke, [0.1, 0.9, 0.4, 0.95]), "{case}");
+
+            // Dragging outside the page never creates an item on it.
+            let count = state.overlays.len();
+            state.active_tool = ActiveTool::RedactBox;
+            drag((-60, -20), (-40, -10));
+            assert_eq!(state.overlays.len(), count, "{case}");
+
+            // The highlight follows the text on the rotated page.
+            let selection = state.build_text_selection(target, 0, 6).unwrap();
+            assert!(state.highlight_selection(&selection, false));
+            let mark = state.overlays.last().unwrap().clone();
+            let page = bake::Page::load(state.doc, target).unwrap();
+            let want = page.displayed_rect(&selection.rects[0]);
+            drop(page);
+            assert!((mark.x1 - want[0]).abs() < 0.01 && (mark.x2 - want[2]).abs() < 0.01
+                && mark.y1 < want[3] && mark.y2 > want[1], "{case}");
+
+            state.search_query = "Find".into();
+            state.record_edit();
+            let before = state.overlays.len();
+            state.apply_search_redaction(hwnd);
+            assert_eq!(state.overlays.len() - before, if spread { 2 } else { 1 }, "{case}");
+            state.overlays.truncate(before);
+
+            // Screen and saved file agree.
+            state.render_current_page(1400, 1000);
+            let shown = screen(&mut state, hwnd);
+            let sample = |x: f64, y: f64| {
+                let (px, py) = at(&state, x, y);
+                let i = ((py * shown.0 + px) * 4) as usize;
+                [shown.2[i], shown.2[i + 1], shown.2[i + 2]]
+            };
+            assert_eq!(sample(0.3, 0.15), [0, 0, 0], "{case}: redaction on screen");
+            assert_eq!(sample(0.65, 0.75), [0, 0, 255], "{case}: signature left half");
+            assert_eq!(sample(0.85, 0.75), [255, 0, 0], "{case}: signature right half");
+            assert_eq!(sample(0.3, 0.35), [255, 255, 255], "{case}");
+            state.overlays.retain(|o| o.kind != OverlayKind::Redaction);
+            state.save_pdf_to_path(path, None).unwrap();
+            let mut saved = AppState::new();
+            saved.load_file(path).unwrap();
+            let image = raster(saved.doc, target);
+            assert_eq!(pixel(&image, 0.65, 0.75), [0, 0, 255], "{case}: saved");
+            assert_eq!(pixel(&image, 0.85, 0.75), [255, 0, 0], "{case}: saved");
+            assert!(saved.overlays == state.overlays.iter().filter(|o| !matches!(o.kind, OverlayKind::SignatureImage(_))).cloned().collect::<Vec<_>>(), "{case}");
+            // Other viewers draw the highlight on the text.
+            let bytes = fs::read(path).unwrap();
+            let native = annotations::PdfDocument::from_bytes(&bytes).unwrap();
+            let image = raster(native.0, target);
+            let colored: Vec<_> = (0..image.0 * image.1).filter(|i| {
+                let at = (i * 4) as usize;
+                image.2[at + 2] > image.2[at].saturating_add(30) && image.2[at + 1] > 150
+            }).map(|i| (f64::from(i % image.0) / f64::from(image.0), f64::from(i / image.0) / f64::from(image.1))).collect();
+            let inside = colored.iter().filter(|(x, y)| (mark.x1 - 0.01..mark.x2 + 0.01).contains(x) && (mark.y1 - 0.01..mark.y2 + 0.01).contains(y)).count();
+            let area = (mark.x2 - mark.x1) * (mark.y2 - mark.y1) * f64::from(image.0 * image.1);
+            assert!(inside as f64 > area * 0.4 && inside == colored.len(), "{case}: {inside} of {} in {area}", colored.len());
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        }
+
+        // Items of older versions on a cropped page stay where they were drawn.
+        let doc = annotations::PdfDocument(FPDF_CreateNewDocument());
+        let page = bake::Page(FPDFPage_New(doc.0, 0, 600.0, 800.0));
+        let legacy = sample_overlay(OverlayKind::Highlight, [0.5, 0.5, 0.6, 0.55], "");
+        annotations::write_overlays(doc.0, std::slice::from_ref(&legacy)).unwrap();
+        drop(page);
+        let page = bake::Page::load(doc.0, 0).unwrap();
+        FPDFPage_SetCropBox(page.0, 100.0, 100.0, 500.0, 700.0);
+        drop(page);
+        let moved = annotations::take_managed_overlays(doc.0);
+        // 0.5 of 400 pt is x 200, a quarter into the area starting at 100.
+        assert_eq!(moved.len(), 1);
+        assert!((moved[0].x1 - 0.25).abs() < 0.001 && (moved[0].y1 - 400.0 / 600.0).abs() < 0.001);
+        DestroyWindow(hwnd);
+    }
 }

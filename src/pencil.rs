@@ -314,8 +314,7 @@ fn highlight_blending_preserves_black_for_rectangles_and_strokes() {
 }
 
 pub(super) unsafe fn draw(hdc: HDC, x: i32, y: i32, state: &AppState) {
-    for (page_index, bounds) in [(state.current_page, Some(state.p1_rect_in_bmp)), (state.current_page + 1, state.p2_rect_in_bmp)] {
-        let Some(bounds) = bounds else { continue; };
+    for (page_index, bounds) in state.visible_pages() {
         let strokes = state.overlays.iter().filter(|overlay|
             state.show_annotations && matches!(overlay.kind, OverlayKind::Pencil | OverlayKind::FreehandHighlight)
                 && overlay.page_index == page_index)
@@ -323,17 +322,15 @@ pub(super) unsafe fn draw(hdc: HDC, x: i32, y: i32, state: &AppState) {
         if strokes.clone().next().is_none() { continue; }
         let page = FPDF_LoadPage(state.doc, page_index);
         if page.is_null() { continue; }
-        let (w, h) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+        let w = bounds.right - bounds.left;
         let (pw, ph) = (FPDF_GetPageWidth(page), FPDF_GetPageHeight(page));
         let px_per_point = if state.rotation % 2 == 0 { f64::from(w) / pw } else { f64::from(w) / ph };
         let saved = SaveDC(hdc);
         IntersectClipRect(hdc, x + bounds.left, y + bounds.top, x + bounds.right, y + bounds.bottom);
         for stroke in strokes {
             let points: Vec<_> = stroke.points.iter().map(|&(nx, ny)| {
-                let mut p: POINT = zeroed();
-                FPDF_PageToDevice(page, x + bounds.left, y + bounds.top, w, h, state.rotation,
-                    nx * pw, (1.0 - ny) * ph, &mut p.x, &mut p.y);
-                p
+                let p = state.view_pixel(bounds, nx, ny);
+                POINT { x: x + p.x, y: y + p.y }
             }).collect();
             let width = (px_per_point * f64::from(stroke.pencil_style.half_points) / 2.0).round() as i32;
             if stroke.kind == OverlayKind::FreehandHighlight {
@@ -360,30 +357,15 @@ impl AppState {
     }
 
     pub(super) fn extend_pencil(&mut self, x: i32, y: i32) {
+        let Some(page_index) = self.pencil_trace.as_ref().map(|stroke| stroke.page_index) else { return; };
+        let Some((px, py)) = self.page_point_in(page_index, x, y) else { return; };
+        let point = (px.clamp(0.0, 1.0), py.clamp(0.0, 1.0));
         let Some(stroke) = &mut self.pencil_trace else { return; };
-        let bounds = if stroke.page_index == self.current_page { self.p1_rect_in_bmp }
-            else if stroke.page_index == self.current_page + 1 {
-                let Some(bounds) = self.p2_rect_in_bmp else { return; };
-                bounds
-            } else { return; };
-        let (w, h) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
-        if w <= 0 || h <= 0 || stroke.points.len() >= 100_000 { return; }
-        unsafe {
-            let page = FPDF_LoadPage(self.doc, stroke.page_index);
-            if page.is_null() { return; }
-            let (mut px, mut py) = (0.0, 0.0);
-            FPDF_DeviceToPage(page, 0, 0, w, h, self.rotation,
-                (x - self.last_draw_x - bounds.left).clamp(0, w),
-                (y - self.last_draw_y - bounds.top).clamp(0, h), &mut px, &mut py);
-            let point = ((px / FPDF_GetPageWidth(page)).clamp(0.0, 1.0),
-                (1.0 - py / FPDF_GetPageHeight(page)).clamp(0.0, 1.0));
-            FPDF_ClosePage(page);
-            if stroke.points.last() == Some(&point) { return; }
-            stroke.points.push(point);
-            stroke.x1 = stroke.x1.min(point.0);
-            stroke.y1 = stroke.y1.min(point.1);
-            stroke.x2 = stroke.x2.max(point.0);
-            stroke.y2 = stroke.y2.max(point.1);
-        }
+        if stroke.points.len() >= 100_000 || stroke.points.last() == Some(&point) { return; }
+        stroke.points.push(point);
+        stroke.x1 = stroke.x1.min(point.0);
+        stroke.y1 = stroke.y1.min(point.1);
+        stroke.x2 = stroke.x2.max(point.0);
+        stroke.y2 = stroke.y2.max(point.1);
     }
 }

@@ -22,9 +22,16 @@ mod history;
 mod pages;
 mod conversion;
 mod ime;
+mod password;
+mod text;
+mod text_edit;
 mod watermark_dialog;
 mod watermark;
 
+use windows_sys::Win32::Graphics::Gdi::{
+    IntersectClipRect, ModifyWorldTransform, RestoreDC, SaveDC, SetGraphicsMode, SetWorldTransform,
+    GM_ADVANCED, GM_COMPATIBLE, MWT_IDENTITY, XFORM,
+};
 use windows_sys::Win32::{
     Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
     Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE},
@@ -207,6 +214,8 @@ const IDM_VIEW_AUTO_BOOKMARK: u16 = 5014;
 const IDM_VIEW_FULLSCREEN: u16 = 5015;
 const IDM_VIEW_THUMBNAILS: u16 = 5016;
 const IDM_VIEW_ANNOTATIONS: u16 = 5017;
+const IDM_VIEW_TOGGLE_EDIT: u16 = 5018;
+const IDM_EDIT_UNIT: u16 = 5019;
 
 const IDM_ORG_INSERT_BLANK: u16 = 6001;
 const IDM_ORG_INSERT_PDF: u16 = 6002;
@@ -674,6 +683,7 @@ enum InputMode {
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum ActiveTool {
+    EditText,
     Pan,
     TextSelect,
     Highlight,
@@ -756,6 +766,8 @@ const TOOLBAR_BUTTONS: &[ToolbarButton] = &[
     ToolbarButton { id: IDM_VIEW_SPREAD, label: "2p양면", width: 70, icon: 0xE89A },
     ToolbarButton { id: IDM_THEME_DARK_DOC, label: "다크", width: 60, icon: 0xE708 },
     ToolbarButton { id: IDM_VIEW_THUMBNAILS, label: "페이지", width: 70, icon: THUMBNAILS_ICON },
+    ToolbarButton { id: IDM_VIEW_TOGGLE_EDIT, label: "편집   읽기", width: 132, icon: 0xE70F },
+    ToolbarButton { id: IDM_EDIT_UNIT, label: "단락 모드", width: 90, icon: 0xE70D },
     ToolbarButton { id: IDM_ANNOT_TEXT_SELECT, label: "선택", width: 60, icon: 0xE762 },
     ToolbarButton { id: IDM_ANNOT_NONE, label: "이동", width: 60, icon: 0xE7C2 },
     ToolbarButton { id: IDM_ANNOT_HIGHLIGHT, label: "강조", width: 60, icon: 0xE7E6 },
@@ -766,8 +778,6 @@ const TOOLBAR_BUTTONS: &[ToolbarButton] = &[
     ToolbarButton { id: IDM_SIGN_UPLOAD_IMAGE, label: "서명", width: 60, icon: 0xE70F },
     ToolbarButton { id: IDM_EDIT_ADD_TEXT, label: "텍스트", width: 70, icon: 0xE8D2 },
     ToolbarButton { id: IDM_TOOL_SEARCH, label: "검색", width: 60, icon: SEARCH_ICON },
-    ToolbarButton { id: IDM_TB_PREV_PAGE, label: "", width: 32, icon: 0xE76B },
-    ToolbarButton { id: IDM_TB_NEXT_PAGE, label: "", width: 32, icon: 0xE76C },
 ];
 
 fn toolbar_scale(value: i32, dpi: u32) -> i32 {
@@ -815,6 +825,7 @@ struct AppState {
     toolbar_height: i32,
     doc: *mut c_void,
     pdf_bytes: Vec<u8>,
+    password: Option<CString>,
     current_path: Option<String>,
     file_name: String,
     page_count: i32,
@@ -879,6 +890,8 @@ struct AppState {
     thumb_cache: HashMap<i32, ThumbnailCache>,
 
     active_tool: ActiveTool,
+    read_only: bool,
+    editor: text_edit::Editor,
     show_annotations: bool,
     overlays: Vec<UserOverlay>,
     highlight_settings: highlight::Settings,
@@ -919,6 +932,7 @@ impl AppState {
             toolbar_height: TOOLBAR_HEIGHT,
             doc: null_mut(),
             pdf_bytes: Vec::new(),
+            password: None,
             current_path: None,
             file_name: String::from("파일 없음 (상단 [열기] 버튼 또는 O키로 열기)"),
             page_count: 0,
@@ -979,6 +993,8 @@ impl AppState {
             thumb_scroll: 0,
             thumb_cache: HashMap::new(),
             active_tool: ActiveTool::TextSelect,
+            read_only: false,
+            editor: text_edit::Editor::default(),
             show_annotations: true,
             overlays: Vec::new(),
             highlight_settings: highlight::Settings::default(),
@@ -1044,6 +1060,44 @@ impl AppState {
             }
         }
         None
+    }
+
+    /// Pages on screen with their area inside the rendered bitmap.
+    fn visible_pages(&self) -> Vec<(i32, RECT)> {
+        let second = self.p2_rect_in_bmp.filter(|_| self.current_page + 1 < self.page_count);
+        std::iter::once((self.current_page, self.p1_rect_in_bmp))
+            .chain(second.map(|bounds| (self.current_page + 1, bounds))).collect()
+    }
+
+    /// Page position (0..1) to the rotated view and back.
+    fn to_view(&self, x: f64, y: f64) -> (f64, f64) {
+        match self.rotation { 1 => (1.0 - y, x), 2 => (1.0 - x, 1.0 - y), 3 => (y, 1.0 - x), _ => (x, y) }
+    }
+    fn from_view(&self, u: f64, v: f64) -> (f64, f64) {
+        match self.rotation { 1 => (v, 1.0 - u), 2 => (1.0 - u, 1.0 - v), 3 => (1.0 - v, u), _ => (u, v) }
+    }
+
+    fn view_pixel(&self, bounds: RECT, x: f64, y: f64) -> POINT {
+        let (u, v) = self.to_view(x, y);
+        POINT {
+            x: bounds.left + (u * f64::from(bounds.right - bounds.left)).round() as i32,
+            y: bounds.top + (v * f64::from(bounds.bottom - bounds.top)).round() as i32,
+        }
+    }
+
+    /// Position on a visible page; outside 0..1 when the mouse left that page.
+    fn page_point_in(&self, page: i32, client_x: i32, client_y: i32) -> Option<(f64, f64)> {
+        let (_, bounds) = self.visible_pages().into_iter().find(|(index, _)| *index == page)?;
+        let (w, h) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+        if w <= 0 || h <= 0 { return None; }
+        Some(self.from_view(f64::from(client_x - self.last_draw_x - bounds.left) / f64::from(w),
+            f64::from(client_y - self.last_draw_y - bounds.top) / f64::from(h)))
+    }
+
+    fn page_point(&self, client_x: i32, client_y: i32) -> Option<(i32, f64, f64)> {
+        let (page, ..) = self.hit_test_page_area(client_x, client_y)?;
+        let (x, y) = self.page_point_in(page, client_x, client_y)?;
+        Some((page, x, y))
     }
 
     fn get_char_index_at_client_pos(&self, client_x: i32, client_y: i32) -> Option<(i32, i32)> {
@@ -1274,8 +1328,11 @@ impl AppState {
                 FPDF_CloseDocument(self.doc);
             }
             self.doc = new_doc;
+            self.read_only = false;
+            self.active_tool = ActiveTool::EditText;
             self.history = history::EditHistory::default();
             self.pdf_bytes.clear();
+            self.password = None;
             self.current_path = None;
             self.file_name = String::from("제목 없음-1.pdf");
             self.page_count = FPDF_GetPageCount(self.doc);
@@ -1300,44 +1357,17 @@ impl AppState {
         }
         self.create_blank_pdf(hwnd);
         unsafe {
-            let page = FPDF_LoadPage(self.doc, 0);
-            if !page.is_null() {
-                for (i, line) in clip_text.lines().take(45).enumerate() {
-                    let y_pos = 790.0 - (i as f64) * 16.0;
-                    Self::insert_pdf_text_object(self.doc, page, line, 40.0, y_pos, 11.0);
-                }
-                FPDFPage_GenerateContent(page);
-                FPDF_ClosePage(page);
+            let lines: Vec<_> = clip_text.lines().take(45).enumerate()
+                .map(|(i, line)| (line, 40.0, 52.0 + i as f64 * 16.0)).collect();
+            if let Err(err) = bake::Page::load(self.doc, 0).and_then(|page| text::insert(self.doc, &page, &lines, 11.0)) {
+                self.status_msg = Some(format!("PDF 생성 실패: {}", err));
+                self.refresh_view(hwnd, true);
+                return;
             }
         }
         self.clear_thumbnail_cache();
         self.status_msg = Some("클립보드 텍스트로부터 PDF 생성 완료".to_string());
         self.refresh_view(hwnd, true);
-    }
-
-    unsafe fn insert_pdf_text_object(doc: *mut c_void, page: *mut c_void, text: &str, x: f64, y: f64, size: f32) {
-        let Ok(font_name) = CString::new("Helvetica") else { return };
-        let dll_name = to_wstring("pdfium.dll");
-        let hmod = GetModuleHandleW(dll_name.as_ptr());
-        if hmod.is_null() {
-            return;
-        }
-        type CreateTextObjFn = unsafe extern "C" fn(*mut c_void, *const c_char, c_float) -> *mut c_void;
-        let sym1 = CString::new("FPDFPageObj_NewTextObj").unwrap();
-        let sym2 = CString::new("FPDFPageObj_CreateNewTextObj").unwrap();
-        let proc = GetProcAddress(hmod, sym1.as_ptr() as *const u8)
-            .or_else(|| GetProcAddress(hmod, sym2.as_ptr() as *const u8));
-        if let Some(f) = proc {
-            let create_fn: CreateTextObjFn = std::mem::transmute(f);
-            let text_obj = create_fn(doc, font_name.as_ptr(), size);
-            if !text_obj.is_null() {
-                let wide = to_wstring(text);
-                FPDFText_SetText(text_obj, wide.as_ptr());
-                FPDFPageObj_SetFillColor(text_obj, 20, 20, 20, 255);
-                FPDFPageObj_Transform(text_obj, 1.0, 0.0, 0.0, 1.0, x, y);
-                FPDFPage_InsertObject(page, text_obj);
-            }
-        }
     }
 
     fn save_pdf_to_path(&mut self, path: &str, version: Option<i32>) -> Result<(), String> {
@@ -1359,6 +1389,7 @@ impl AppState {
 
     /// Edits that belong to one document must not follow into the next one.
     fn reset_document_edits(&mut self) {
+        self.editor.invalidate();
         self.overlays.clear();
         self.watermark_text = None;
         self.watermark_settings = watermark::Settings::default();
@@ -1372,20 +1403,23 @@ impl AppState {
     }
 
     fn load_file(&mut self, path: &str) -> Result<(), String> {
-        let bytes = fs::read(path).map_err(|e| format!("파일 읽기 실패: {}", e))?;
+        self.load_file_with(path, None).map_err(String::from)
+    }
+
+    fn load_file_with(&mut self, path: &str, password: Option<CString>) -> Result<(), password::OpenError> {
+        let other = password::OpenError::Other;
+        let bytes = fs::read(path).map_err(|e| other(format!("파일 읽기 실패: {}", e)))?;
         if bytes.is_empty() {
-            return Err("빈 파일입니다.".to_string());
+            return Err(other("빈 파일입니다.".to_string()));
         }
-        let new_doc = unsafe { FPDF_LoadMemDocument(bytes.as_ptr() as *const c_void, bytes.len() as c_int, null()) };
-        if new_doc.is_null() {
-            let err = unsafe { FPDF_GetLastError() };
-            return Err(format!("PDFium 로드 에러 (코드: {})", err));
-        }
+        let new_doc = unsafe { password::open_document(&bytes, password.as_deref())? };
         if !self.doc.is_null() {
             unsafe { FPDF_CloseDocument(self.doc) };
         }
         self.pdf_bytes = bytes;
+        self.password = password;
         self.doc = new_doc;
+        self.read_only = true;
         self.current_path = Some(path.to_string());
         self.page_count = unsafe { FPDF_GetPageCount(self.doc) };
         self.current_page = 0;
@@ -1402,7 +1436,7 @@ impl AppState {
         self.clear_thumbnail_cache();
         self.hovered_link = None;
         self.text_selection = None;
-        self.status_msg = None;
+        self.status_msg = Some("읽기 모드".into());
         self.input_mode = InputMode::Normal;
         self.active_tool = ActiveTool::TextSelect;
         self.search_query.clear();
@@ -1421,7 +1455,7 @@ impl AppState {
         self.sidebar_tab = SidebarTab::Thumbnails;
         self.overlays = unsafe { annotations::take_managed_overlays(self.doc) };
         self.history = history::EditHistory::default();
-        self.mark_saved()?;
+        self.mark_saved().map_err(other)?;
         Ok(())
     }
 
@@ -1490,18 +1524,12 @@ impl AppState {
             self.create_blank_pdf(hwnd);
         }
         let Some(ext_path) = open_file_dialog(hwnd) else { return };
-        let Ok(bytes) = fs::read(&ext_path) else { return };
         unsafe {
-            let src_doc = FPDF_LoadMemDocument(bytes.as_ptr() as *const c_void, bytes.len() as c_int, null());
-            if src_doc.is_null() {
-                self.status_msg = Some("병합할 PDF 파일을 열 수 없습니다".to_string());
-                update_window_title(hwnd, self);
-                return;
-            }
+            let Some((source, _bytes)) = password::open_other(hwnd, &ext_path) else { return };
+            let src_doc = source.0;
             let insert_idx = if at_end { self.page_count } else { (self.current_page + 1).min(self.page_count) };
             let added = FPDF_GetPageCount(src_doc);
             let ok = FPDF_ImportPages(self.doc, src_doc, null(), insert_idx);
-            FPDF_CloseDocument(src_doc);
             if ok != 0 {
                 for overlay in &mut self.overlays { if overlay.page_index>=insert_idx { overlay.page_index+=added; } }
                 self.overlays.extend(annotations::take_managed_overlays(self.doc));
@@ -1521,6 +1549,7 @@ impl AppState {
         if self.doc.is_null() || self.page_count <= 0 {
             return;
         }
+        if !unsafe { self.confirm_unprotected(hwnd) } { return; }
         let default_name = format!("extracted_page_{}.pdf", self.current_page + 1);
         let Some(save_path) = save_custom_dialog(hwnd, &default_name, "PDF 문서 (*.pdf)\0*.pdf\0\0", "pdf") else { return };
         unsafe {
@@ -1596,6 +1625,7 @@ impl AppState {
         part.overlays = mine;
         part.signatures = self.signatures.clone();
         part.doc = self.doc;
+        part.password = self.password.clone();
         let result = part.export_copy();
         part.doc = null_mut(); // borrowed above; AppState closes what it owns
         let export = result?;
@@ -1605,7 +1635,7 @@ impl AppState {
             drop(page);
             annotations::serialize_document(export.doc(), None)?
         };
-        let doc = unsafe { annotations::PdfDocument::from_bytes(&bytes)? };
+        let doc = unsafe { annotations::PdfDocument::from_bytes_with(&bytes, self.password.as_deref())? };
         unsafe { FPDF_CloseDocument(self.doc); }
         self.doc = doc.0;
         std::mem::forget(doc);
@@ -1624,12 +1654,9 @@ impl AppState {
             return;
         }
         let Some(other_path) = open_file_dialog(hwnd) else { return };
-        let Ok(bytes) = fs::read(&other_path) else { return };
         unsafe {
-            let doc2 = FPDF_LoadMemDocument(bytes.as_ptr() as *const c_void, bytes.len() as c_int, null());
-            if doc2.is_null() {
-                return;
-            }
+            let Some((source, _bytes)) = password::open_other(hwnd, &other_path) else { return };
+            let doc2 = source.0;
             let count2 = FPDF_GetPageCount(doc2);
             let min_pages = self.page_count.min(count2);
             let mut diff_pages = Vec::new();
@@ -1656,7 +1683,6 @@ impl AppState {
                     diff_pages.push(p + 1);
                 }
             }
-            FPDF_CloseDocument(doc2);
             let report = format!(
                 "[PDF 문서 비교 결과]\n\n• 기준 문서: {} ({} 페이지)\n• 비교 문서: {} ({} 페이지)\n• 텍스트 차이 감지 페이지 수: {}개\n• 차이 발생 페이지: {:?}",
                 self.file_name, self.page_count, other_path, count2, diff_pages.len(), diff_pages
@@ -1960,35 +1986,27 @@ impl AppState {
         if self.doc.is_null() || self.search_query.is_empty() {
             return;
         }
-        let matches = self.collect_matches_on_page(self.current_page);
-        unsafe {
-            let page = FPDF_LoadPage(self.doc, self.current_page);
-            if !page.is_null() {
-                let pw = FPDF_GetPageWidth(page).max(1.0);
-                let ph = FPDF_GetPageHeight(page).max(1.0);
-                let mut count = 0;
-                for m in matches {
-                    for r in m.rects {
-                        self.overlays.push(UserOverlay {
-                            page_index: self.current_page,
-                            kind: OverlayKind::Redaction,
-                            x1: (r.left / pw).clamp(0.0, 1.0),
-                            y1: (1.0 - r.top / ph).clamp(0.0, 1.0),
-                            x2: (r.right / pw).clamp(0.0, 1.0),
-                            y2: (1.0 - r.bottom / ph).clamp(0.0, 1.0),
-                            points: Vec::new(),
-                            label: String::from("REDACTED"),
-                            checked: false,
-                            highlight_color: highlight::LEGACY_COLOR,
-                            pencil_style: pencil::Style::default(),
-                        });
-                        count += 1;
-                    }
-                }
-                FPDF_ClosePage(page);
-                self.status_msg = Some(format!("'{}' 검색 결과 {}건 교정(검은색 마스킹) 완료", self.search_query, count));
+        if !self.record_edit() { return; }
+        let mut count = 0;
+        for (page_index, _) in self.visible_pages() {
+            let matches = self.collect_matches_on_page(page_index);
+            let Ok(page) = (unsafe { bake::Page::load(self.doc, page_index) }) else { continue };
+            for r in matches.into_iter().flat_map(|m| m.rects) {
+                let [x1, y1, x2, y2] = unsafe { page.displayed_rect(&r) }.map(|v| v.clamp(0.0, 1.0));
+                self.overlays.push(UserOverlay {
+                    page_index,
+                    kind: OverlayKind::Redaction,
+                    x1, y1, x2, y2,
+                    points: Vec::new(),
+                    label: String::from("REDACTED"),
+                    checked: false,
+                    highlight_color: highlight::LEGACY_COLOR,
+                    pencil_style: pencil::Style::default(),
+                });
+                count += 1;
             }
         }
+        self.status_msg = Some(format!("화면에 보이는 페이지에서 '{}' {}건 마스킹 완료", self.search_query, count));
         self.refresh_view(hwnd, true);
     }
 
@@ -2384,6 +2402,7 @@ impl AppState {
     fn refresh_view(&mut self, hwnd: HWND, force_rerender: bool) {
         unsafe { self.update_toolbar_layout(hwnd); }
         if force_rerender {
+            self.editor.invalidate();
             self.pixels.clear();
         }
         unsafe {
@@ -2644,6 +2663,7 @@ impl AppState {
 
     fn is_toolbar_btn_active(&self, id: u16) -> bool {
         match id {
+            IDM_VIEW_TOGGLE_EDIT => !self.doc.is_null() && !self.read_only,
             IDM_VIEW_FIT_WIDTH => self.fit_mode == FitMode::Width,
             IDM_VIEW_FIT_HEIGHT => self.fit_mode == FitMode::Height,
             IDM_VIEW_SPREAD => self.spread_mode,
@@ -2659,6 +2679,55 @@ impl AppState {
             IDM_TOOL_SEARCH => self.input_mode == InputMode::Search,
             _ => false,
         }
+    }
+
+    fn command_enabled(&self, id: u16) -> bool {
+        match id {
+            IDM_VIEW_TOGGLE_EDIT => !self.doc.is_null(),
+            IDM_EDIT_UNIT => !self.read_only && !self.doc.is_null(),
+            IDM_FILE_SAVE => !self.read_only || self.has_unsaved_changes(),
+            IDM_EDIT_ADD_TEXT..=IDM_EDIT_BATES_NUMBER | IDM_EDIT_UNDO | IDM_EDIT_REDO
+            | IDM_ANNOT_HIGHLIGHT..=IDM_ANNOT_MEASURE_AREA | IDM_ANNOT_CLEAR_ALL
+            | IDM_ANNOT_HIGHLIGHT_OPTIONS | IDM_ANNOT_PENCIL_OPTIONS
+            | IDM_ORG_INSERT_BLANK..=IDM_ORG_DELETE_PAGE | IDM_ORG_CROP_MARGIN
+            | IDM_ORG_ROTATE_PAGE_OBJ | IDM_ORG_REORDER | IDM_TOOL_MERGE_PDF | IDM_TOOL_FLATTEN
+            | IDM_FORM_ADD_TEXTFIELD..=IDM_FORM_RECOGNIZE
+            | IDM_FORM_ADD_RADIO..=IDM_FORM_ADD_DATE | IDM_FORM_IMPORT_FDF | IDM_FORM_RESET_DATA
+            | IDM_CTX_HIGHLIGHT | IDM_SEC_REDACT_TOOL..=IDM_SIGN_PLACE_SAVED => !self.read_only,
+            _ => true,
+        }
+    }
+
+    unsafe fn toggle_edit_mode(&mut self, hwnd: HWND) {
+        self.read_only = !self.read_only;
+        self.editor.invalidate();
+        self.text_selection = None;
+        if self.read_only {
+            if !matches!(self.active_tool, ActiveTool::Pan | ActiveTool::TextSelect) {
+                self.active_tool = ActiveTool::TextSelect;
+                self.text_selection = None;
+            }
+            if !matches!(self.input_mode, InputMode::Normal | InputMode::Search | InputMode::GotoPage)
+                && !matches!(self.input_mode, InputMode::PageOperation(id) if self.command_enabled(id))
+            {
+                self.input_mode = InputMode::Normal;
+                self.text_prompt_buf.clear();
+                self.goto_input.clear();
+            }
+            let had_capture = self.is_dragging || self.resizing_sidebar;
+            self.is_dragging = false;
+            self.resizing_sidebar = false;
+            self.pencil_trace = None;
+            self.is_resizing_overlay = false;
+            self.is_moving_overlay = false;
+            self.selected_overlay_idx = None;
+            if had_capture { ReleaseCapture(); }
+        } else {
+            self.active_tool = ActiveTool::EditText;
+            self.input_mode = InputMode::Normal;
+        }
+        self.status_msg = Some(if self.read_only { "읽기 모드" } else { "편집 모드 · 글을 클릭하여 수정하거나 드래그하여 이동하세요" }.into());
+        self.refresh_view(hwnd, false);
     }
 }
 
@@ -3219,18 +3288,30 @@ unsafe fn draw_top_toolbar(hdc: *mut c_void, client_w: i32, dpi: u32, state: &Ap
     let icon_size = toolbar_scale(ICON_SIZE, dpi);
     let icon_font = create_icon_font(icon_size);
     for (btn, btn_rc) in TOOLBAR_BUTTONS.iter().zip(&state.toolbar_rects) {
-        let is_active = state.is_toolbar_btn_active(btn.id);
-        let is_hover = state.hover_tb_id == Some(btn.id);
+        if btn.id == IDM_VIEW_TOGGLE_EDIT {
+            text_edit::draw_switch(hdc,btn_rc,dpi,state);
+            continue;
+        }
+        let enabled = state.command_enabled(btn.id);
+        let is_active = enabled && state.is_toolbar_btn_active(btn.id);
+        let is_hover = enabled && state.hover_tb_id == Some(btn.id);
         let bg_col = if is_active { state.theme.color(0x00F5E1CA, 0x007A4B16) } else if is_hover { state.theme.color(0x00DCDCDC, 0x00505055) } else { state.theme.color(0x00E9E9E9, 0x003C3C40) };
         let btn_brush = CreateSolidBrush(bg_col);
         FillRect(hdc, btn_rc, btn_brush);
         DeleteObject(btn_brush as _);
 
-        let foreground = if is_active { state.theme.color(0x00804000, 0x0066EAFF) } else { state.theme.color(0x00222222, 0x00F0F0F0) };
-        let w_lbl: Vec<u16> = btn.label.encode_utf16().collect();
+        let foreground = if !enabled {
+            state.theme.color(0x00787878, 0x00909090)
+        } else if is_active {
+            state.theme.color(0x00804000, 0x0066EAFF)
+        } else {
+            state.theme.color(0x00222222, 0x00F0F0F0)
+        };
+        let label = if btn.id == IDM_EDIT_UNIT && !state.editor.paragraphs { "선 모드" } else { btn.label };
+        let w_lbl: Vec<u16> = label.encode_utf16().collect();
         let mut size: SIZE = zeroed();
         GetTextExtentPoint32W(hdc, w_lbl.as_ptr(), w_lbl.len() as i32, &mut size);
-        let gap = toolbar_icon_gap(btn.label, dpi);
+        let gap = toolbar_icon_gap(label, dpi);
         let content_width = icon_size + gap + size.cx;
         let left = btn_rc.left + (btn_rc.right - btn_rc.left - content_width) / 2;
         let top = btn_rc.top + (btn_rc.bottom - btn_rc.top - icon_size) / 2;
@@ -3322,16 +3403,46 @@ unsafe fn draw_bottom_status_bar(hdc: *mut c_void, client_w: i32, client_h: i32,
     SelectObject(hdc, old_font);
 }
 
+/// Turns a picture clockwise by quarter turns.
+fn rotate_bgra(pixels: &[u8], width: i32, height: i32, turns: i32) -> (std::borrow::Cow<'_, [u8]>, i32, i32) {
+    if turns == 0 { return (pixels.into(), width, height); }
+    let (w, h) = (width as usize, height as usize);
+    let (rw, rh) = if turns % 2 == 1 { (h, w) } else { (w, h) };
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..rh {
+        for x in 0..rw {
+            let (sx, sy) = match turns { 1 => (y, h - 1 - x), 2 => (w - 1 - x, h - 1 - y), _ => (w - 1 - y, x) };
+            let (from, to) = ((sy * w + sx) * 4, (y * rw + x) * 4);
+            out[to..to + 4].copy_from_slice(&pixels[from..from + 4]);
+        }
+    }
+    (out.into(), rw as i32, rh as i32)
+}
+
 unsafe fn draw_page_overlays_and_guides(hdc: *mut c_void, page_x: i32, page_y: i32, client_w: i32, client_h: i32, state: &AppState) {
     let font = GetStockObject(DEFAULT_GUI_FONT);
     let old_font = SelectObject(hdc, font);
     SetBkMode(hdc, TRANSPARENT as i32);
 
-    let pw = state.bmp_width;
-    let ph = state.bmp_height;
-
-    if state.show_annotations {
-        for ov in state.overlays.iter().filter(|o| o.page_index == state.current_page) {
+    let (origin_x, origin_y) = (page_x, page_y);
+    for (page_index, bounds) in state.visible_pages().into_iter().filter(|_| state.show_annotations) {
+        let saved = SaveDC(hdc);
+        let (left, top) = (origin_x + bounds.left, origin_y + bounds.top);
+        let (view_w, view_h) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+        IntersectClipRect(hdc, left, top, left + view_w, top + view_h);
+        // Items are drawn on the unrotated page; GDI turns them with the view.
+        let (pw, ph) = if state.rotation % 2 == 1 { (view_h, view_w) } else { (view_w, view_h) };
+        let (page_x, page_y) = (0, 0);
+        let (l, t, w, h) = (left as f32, top as f32, view_w as f32, view_h as f32);
+        let transform = match state.rotation {
+            1 => XFORM { eM11: 0.0, eM12: 1.0, eM21: -1.0, eM22: 0.0, eDx: l + w, eDy: t },
+            2 => XFORM { eM11: -1.0, eM12: 0.0, eM21: 0.0, eM22: -1.0, eDx: l + w, eDy: t + h },
+            3 => XFORM { eM11: 0.0, eM12: -1.0, eM21: 1.0, eM22: 0.0, eDx: l, eDy: t + h },
+            _ => XFORM { eM11: 1.0, eM12: 0.0, eM21: 0.0, eM22: 1.0, eDx: l, eDy: t },
+        };
+        SetGraphicsMode(hdc, GM_ADVANCED);
+        SetWorldTransform(hdc, &transform);
+        for ov in state.overlays.iter().filter(|o| o.page_index == page_index) {
             let x1 = page_x + (ov.x1 * pw as f64) as i32;
             let y1 = page_y + (ov.y1 * ph as f64) as i32;
             let x2 = page_x + (ov.x2 * pw as f64) as i32;
@@ -3423,25 +3534,34 @@ unsafe fn draw_page_overlays_and_guides(hdc: *mut c_void, page_x: i32, page_y: i
                         let ry1 = y1.min(y2);
                         let rw = (x1.max(x2) - rx1).max(32);
                         let rh = (y1.max(y2) - ry1).max(24);
+                        // AlphaBlend cannot rotate, so the picture is turned first.
+                        let (turned, sw, sh) = rotate_bgra(&sig.pm_bgra, sig.width, sig.height, state.rotation);
+                        let a = state.to_view(f64::from(rx1) / f64::from(pw), f64::from(ry1) / f64::from(ph));
+                        let b = state.to_view(f64::from(rx1 + rw) / f64::from(pw), f64::from(ry1 + rh) / f64::from(ph));
+                        let device = |u: f64, v: f64| (left + (u * f64::from(view_w)).round() as i32, top + (v * f64::from(view_h)).round() as i32);
+                        let (dx1, dy1) = device(a.0.min(b.0), a.1.min(b.1));
+                        let (dx2, dy2) = device(a.0.max(b.0), a.1.max(b.1));
+                        ModifyWorldTransform(hdc, null(), MWT_IDENTITY);
                         let src_dc = CreateCompatibleDC(hdc);
-                        let src_bm = CreateCompatibleBitmap(hdc, sig.width, sig.height);
+                        let src_bm = CreateCompatibleBitmap(hdc, sw, sh);
                         let old_sbm = SelectObject(src_dc, src_bm as _);
                         let mut bmi: BITMAPINFO = zeroed();
                         bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-                        bmi.bmiHeader.biWidth = sig.width;
-                        bmi.bmiHeader.biHeight = -sig.height;
+                        bmi.bmiHeader.biWidth = sw;
+                        bmi.bmiHeader.biHeight = -sh;
                         bmi.bmiHeader.biPlanes = 1;
                         bmi.bmiHeader.biBitCount = 32;
                         bmi.bmiHeader.biCompression = BI_RGB;
                         StretchDIBits(
-                            src_dc, 0, 0, sig.width, sig.height, 0, 0, sig.width, sig.height,
-                            sig.pm_bgra.as_ptr() as *const c_void, &bmi, DIB_RGB_COLORS, SRCCOPY,
+                            src_dc, 0, 0, sw, sh, 0, 0, sw, sh,
+                            turned.as_ptr() as *const c_void, &bmi, DIB_RGB_COLORS, SRCCOPY,
                         );
                         let bf = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
-                        AlphaBlend(hdc as *mut c_void, rx1, ry1, rw, rh, src_dc as *mut c_void, 0, 0, sig.width, sig.height, bf);
+                        AlphaBlend(hdc as *mut c_void, dx1, dy1, dx2 - dx1, dy2 - dy1, src_dc as *mut c_void, 0, 0, sw, sh, bf);
                         SelectObject(src_dc, old_sbm);
                         DeleteObject(src_bm as _);
                         DeleteDC(src_dc);
+                        SetWorldTransform(hdc, &transform);
 
                         let pen = CreatePen(PS_DOT, 1, 0x00FF8800);
                         let old_p = SelectObject(hdc, pen as _);
@@ -3471,6 +3591,9 @@ unsafe fn draw_page_overlays_and_guides(hdc: *mut c_void, page_x: i32, page_y: i
                 }
             }
         }
+        ModifyWorldTransform(hdc, null(), MWT_IDENTITY);
+        SetGraphicsMode(hdc, GM_COMPATIBLE);
+        RestoreDC(hdc, saved);
     }
 
     if state.is_dragging && state.active_tool == ActiveTool::PlaceSignature {
@@ -3564,6 +3687,8 @@ unsafe fn build_main_menu_bar() -> *mut c_void {
     add_sub(hmenu, m_conv, "변환(&C)");
 
     let m_view = CreatePopupMenu();
+    add_item(m_view, IDM_VIEW_TOGGLE_EDIT, "편집·읽기 모드 전환");
+    add_sep(m_view);
     add_item(m_view, IDM_VIEW_ZOOM_IN, "확대(&I)\t+");
     add_item(m_view, IDM_VIEW_ZOOM_OUT, "축소(&O)\t-");
     add_item(m_view, IDM_VIEW_ACTUAL_SIZE, "기준 배율 100%");
@@ -3790,6 +3915,7 @@ unsafe fn confirm_redaction(hwnd: HWND, state: &AppState) -> bool {
 }
 
 unsafe fn handle_menu_command(hwnd: HWND, cmd_id: u16, state: &mut AppState) {
+    if !state.command_enabled(cmd_id) { return; }
     if matches!(cmd_id, IDM_FILE_NEW_BLANK | IDM_FILE_FROM_CLIPBOARD | IDM_FILE_OPEN) && !state.confirm_unsaved(hwnd) { return; }
     let native_edit = matches!(cmd_id, IDM_ORG_INSERT_BLANK | IDM_ORG_INSERT_PDF | IDM_ORG_DELETE_PAGE |
         IDM_ORG_CROP_MARGIN | IDM_TOOL_MERGE_PDF | IDM_TOOL_FLATTEN);
@@ -3800,6 +3926,8 @@ unsafe fn handle_menu_command(hwnd: HWND, cmd_id: u16, state: &mut AppState) {
         if native_edit { state.history.native_cache = None; }
     }
     match cmd_id {
+        IDM_VIEW_TOGGLE_EDIT => state.toggle_edit_mode(hwnd),
+        IDM_EDIT_UNIT => text_edit::unit_menu(hwnd,state),
         IDM_TOOL_OCR_EXTRACT => { if !state.doc.is_null() {state.export_ocr(hwnd);} }
         IDM_CONV_TO_DOCX => { if !state.doc.is_null() {state.export_docx(hwnd);} }
         IDM_ORG_EXTRACT_RANGE | IDM_ORG_SPLIT_PDF | IDM_ORG_REORDER => {
@@ -3815,13 +3943,7 @@ unsafe fn handle_menu_command(hwnd: HWND, cmd_id: u16, state: &mut AppState) {
         IDM_FILE_FROM_CLIPBOARD => state.create_pdf_from_clipboard(hwnd),
         IDM_FILE_OPEN => {
             if let Some(path) = open_file_dialog(hwnd) {
-                match state.load_file(&path) {
-                    Ok(()) => state.refresh_view(hwnd, true),
-                    Err(err) => {
-                        state.status_msg = Some(format!("열기 실패: {}", err));
-                        state.refresh_view(hwnd, false);
-                    }
-                }
+                state.open_path(hwnd, &path);
             }
         }
         IDM_FILE_SAVE => {
@@ -4134,7 +4256,16 @@ unsafe fn handle_menu_command(hwnd: HWND, cmd_id: u16, state: &mut AppState) {
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let double_click = msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONDBLCLK;
+    let msg = if double_click { WM_LBUTTONDOWN } else { msg };
     let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
+    if msg == WM_COMMAND && lparam != 0 { return 0; }
+    if !state_ptr.is_null() && matches!(msg, WM_COMMAND | WM_LBUTTONDOWN | WM_RBUTTONDOWN |
+        WM_MOUSEWHEEL | WM_DROPFILES | WM_CLOSE | WM_SIZE | WM_DPICHANGED | WM_DISPLAYCHANGE)
+        && !(&mut *state_ptr).finish_inline(hwnd,true) {
+        if msg==WM_DROPFILES { DragFinish(wparam as HDROP); }
+        return 0;
+    }
     if !state_ptr.is_null() && matches!(msg, 0x0281 | 0x010D | 0x010E | 0x010F) {
         if let Some(result) = ime::handle_message(&mut *state_ptr, hwnd, msg, wparam, lparam) { return result; }
     }
@@ -4143,6 +4274,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         windows_sys::Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED => {
             if !state_ptr.is_null() {
                 let state = &mut *state_ptr;
+                state.editor.switch_drag = None;
+                state.editor.cancel_drag();
                 state.resizing_sidebar = false;
                 if state.is_dragging && (state.active_tool == ActiveTool::Highlight || state.pencil_trace.is_some()) {
                     state.is_dragging = false;
@@ -4207,6 +4340,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
 
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_INITMENUPOPUP if !state_ptr.is_null() => {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                EnableMenuItem, GetMenuItemCount, GetMenuItemID, MF_BYPOSITION, MF_ENABLED, MF_GRAYED,
+            };
+            let state = &*state_ptr;
+            let menu = wparam as *mut c_void;
+            for index in 0..GetMenuItemCount(menu) {
+                let id = GetMenuItemID(menu, index);
+                if id != 0 && id <= u16::MAX as u32 {
+                    let flag = if state.command_enabled(id as u16) { MF_ENABLED } else { MF_GRAYED };
+                    EnableMenuItem(menu, index as u32, MF_BYPOSITION | flag);
+                }
+            }
+            0
+        }
         WM_COMMAND => {
             if !state_ptr.is_null() {
                 let state = &mut *state_ptr;
@@ -4254,9 +4402,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if DragQueryFileW(hdrop, 0, buf.as_mut_ptr(), buf.len() as u32) > 0 {
                     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
                     let path = String::from_utf16_lossy(&buf[..len]);
-                    if state.confirm_unsaved(hwnd) && state.load_file(&path).is_ok() {
-                        state.refresh_view(hwnd, true);
-                    }
+                    if state.confirm_unsaved(hwnd) { state.open_path(hwnd, &path); }
                 }
                 DragFinish(hdrop);
             }
@@ -4272,7 +4418,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let w_hl = to_wstring("형광펜 강조 추가");
                     let w_sch = to_wstring("문서에서 이 단어 검색");
                     AppendMenuW(hpopup, MF_STRING, IDM_CTX_COPY as usize, w_copy.as_ptr());
-                    AppendMenuW(hpopup, MF_STRING, IDM_CTX_HIGHLIGHT as usize, w_hl.as_ptr());
+                    if state.command_enabled(IDM_CTX_HIGHLIGHT) {
+                        AppendMenuW(hpopup, MF_STRING, IDM_CTX_HIGHLIGHT as usize, w_hl.as_ptr());
+                    }
                     AppendMenuW(hpopup, MF_STRING, IDM_CTX_SEARCH as usize, w_sch.as_ptr());
 
                     let mut pt = POINT { x: 0, y: 0 };
@@ -4323,7 +4471,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
                 if !state.is_fullscreen && click_y < state.toolbar_height {
                     if let Some(cmd_id) = hit_test_toolbar(state, click_x, click_y) {
-                        handle_menu_command(hwnd, cmd_id, state);
+                        if cmd_id == IDM_VIEW_TOGGLE_EDIT && state.command_enabled(cmd_id) {
+                            state.editor.switch_drag = Some((click_x,click_x));
+                            SetCapture(hwnd);
+                        } else {
+                            handle_menu_command(hwnd, cmd_id, state);
+                        }
                     }
                     return 0;
                 }
@@ -4391,6 +4544,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     return 0;
                 }
 
+                if state.select_block(hwnd,click_x,click_y) {
+                    if double_click {
+                        state.editor.cancel_drag();
+                        ReleaseCapture();
+                        state.begin_inline(hwnd,Some((click_x,click_y)));
+                    }
+                    return 0;
+                }
                 if matches!(state.active_tool, ActiveTool::TextSelect | ActiveTool::Highlight) {
                     if click_x < state.sidebar_offset() { return 0; }
                     if let Some((page_idx, char_idx)) = state.get_char_index_at_client_pos(click_x, click_y) {
@@ -4419,14 +4580,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                     return 0;
                 }
-                if !state.record_edit() { return 0; }
-                if state.bmp_width > 0 && state.bmp_height > 0 {
-                    let nx = (click_x - state.last_draw_x) as f64 / state.bmp_width as f64;
-                    let ny = (click_y - state.last_draw_y) as f64 / state.bmp_height as f64;
+                if !state.read_only && !state.record_edit() { return 0; }
+                if let Some((page_index, nx, ny)) = state.page_point(click_x, click_y).filter(|_| !state.read_only) {
 
                     if state.active_tool == ActiveTool::Eraser {
                         state.overlays.retain(|o| {
-                            !(o.page_index == state.current_page
+                            !(o.page_index == page_index
                                 && nx >= o.x1.min(o.x2) - 0.03
                                 && nx <= o.x1.max(o.x2) + 0.03
                                 && ny >= o.y1.min(o.y2) - 0.03
@@ -4437,7 +4596,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
 
                     for (idx, ov) in state.overlays.iter().enumerate().rev() {
-                        if ov.page_index == state.current_page && matches!(ov.kind, OverlayKind::SignatureImage(_)) {
+                        if ov.page_index == page_index && matches!(ov.kind, OverlayKind::SignatureImage(_)) {
                             let x_min = ov.x1.min(ov.x2);
                             let x_max = ov.x1.max(ov.x2);
                             let y_min = ov.y1.min(ov.y2);
@@ -4468,7 +4627,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let mut clicked_radio_page = None;
                     let mut clicked_radio_idx = None;
                     for (idx, ov) in state.overlays.iter_mut().enumerate() {
-                        if ov.page_index != state.current_page { continue; }
+                        if ov.page_index != page_index { continue; }
                         if (ov.kind == OverlayKind::FormCheck || ov.kind == OverlayKind::FormRadio)
                             && (nx - ov.x1).abs() < 0.04
                             && (ny - ov.y1).abs() < 0.04
@@ -4532,6 +4691,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let state = &mut *state_ptr;
                 let cur_x = (lparam & 0xFFFF) as i16 as i32;
                 let cur_y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                if let Some((_,x)) = state.editor.switch_drag.as_mut() {
+                    *x = cur_x;
+                    InvalidateRect(hwnd,null(),0);
+                    return 0;
+                }
+                if state.drag_block(hwnd,cur_x,cur_y,false) { return 0; }
                 if state.resizing_sidebar {
                     let mut rect: RECT = zeroed(); GetClientRect(hwnd, &mut rect);
                     let rail_width = state.sidebar_rail_width();
@@ -4560,9 +4725,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 } else {
                     if state.is_resizing_overlay {
                         if let Some(idx) = state.selected_overlay_idx {
-                            if state.bmp_width > 0 && state.bmp_height > 0 {
-                                let nx = ((cur_x - state.last_draw_x) as f64 / state.bmp_width as f64).clamp(0.02, 0.99);
-                                let ny = ((cur_y - state.last_draw_y) as f64 / state.bmp_height as f64).clamp(0.02, 0.99);
+                            let page = state.overlays.get(idx).map_or(-1, |ov| ov.page_index);
+                            if let Some((nx, ny)) = state.page_point_in(page, cur_x, cur_y) {
+                                let (nx, ny) = (nx.clamp(0.02, 0.99), ny.clamp(0.02, 0.99));
                                 if let Some(ov) = state.overlays.get_mut(idx) {
                                     ov.x2 = nx.max(ov.x1 + 0.03);
                                     ov.y2 = ny.max(ov.y1 + 0.025);
@@ -4574,9 +4739,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                     if state.is_moving_overlay {
                         if let Some(idx) = state.selected_overlay_idx {
-                            if state.bmp_width > 0 && state.bmp_height > 0 {
-                                let dx = (cur_x - state.drag_start_x) as f64 / state.bmp_width as f64;
-                                let dy = (cur_y - state.drag_start_y) as f64 / state.bmp_height as f64;
+                            let page = state.overlays.get(idx).map_or(-1, |ov| ov.page_index);
+                            if let (Some(from), Some(to)) = (state.page_point_in(page, state.drag_start_x, state.drag_start_y),
+                                state.page_point_in(page, cur_x, cur_y)) {
+                                let (dx, dy) = (to.0 - from.0, to.1 - from.1);
                                 state.drag_start_x = cur_x;
                                 state.drag_start_y = cur_y;
                                 if let Some(ov) = state.overlays.get_mut(idx) {
@@ -4620,6 +4786,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_LBUTTONUP => {
             if !state_ptr.is_null() {
                 let state = &mut *state_ptr;
+                let x = (lparam & 0xffff) as i16 as i32;
+                let y = ((lparam >> 16) & 0xffff) as i16 as i32;
+                if let Some((start,_)) = state.editor.switch_drag.take() {
+                    ReleaseCapture();
+                    if let Some((r,_)) = state.toolbar_rects.iter().zip(TOOLBAR_BUTTONS).find(|(_,b)|b.id==IDM_VIEW_TOGGLE_EDIT) {
+                        let mid=(r.left+r.right)/2;
+                        let click=(start-x).abs()<toolbar_scale(3,state.window_dpi);
+                        let track=(x-mid).abs()<=toolbar_scale(16,state.window_dpi);
+                        if (click && track) || ((x>=mid)!=state.read_only) { state.toggle_edit_mode(hwnd); }
+                    }
+                    InvalidateRect(hwnd,null(),0);
+                    return 0;
+                }
+                if state.drag_block(hwnd,x,y,true) { return 0; }
                 if state.resizing_sidebar {
                     state.resizing_sidebar = false;
                     ReleaseCapture();
@@ -4673,11 +4853,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         return 0;
                     }
 
-                    if state.bmp_width > 0 && state.bmp_height > 0 {
-                        let x1 = ((state.drag_start_x - state.last_draw_x) as f64 / state.bmp_width as f64).clamp(0.0, 1.0);
-                        let y1 = ((state.drag_start_y - state.last_draw_y) as f64 / state.bmp_height as f64).clamp(0.0, 1.0);
-                        let x2 = ((end_x - state.last_draw_x) as f64 / state.bmp_width as f64).clamp(0.0, 1.0);
-                        let y2 = ((end_y - state.last_draw_y) as f64 / state.bmp_height as f64).clamp(0.0, 1.0);
+                    // An item belongs to the page where the drag started.
+                    if let Some((page_index, sx, sy)) = state.page_point(state.drag_start_x, state.drag_start_y) {
+                        let (ex, ey) = state.page_point_in(page_index, end_x, end_y).unwrap_or((sx, sy));
+                        let (ex, ey) = (ex.clamp(0.0, 1.0), ey.clamp(0.0, 1.0));
+                        let (x1, y1, x2, y2) = (sx.min(ex), sy.min(ey), sx.max(ex), sy.max(ey));
 
                         match state.active_tool {
                             ActiveTool::PlaceSignature => {
@@ -4693,7 +4873,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                                         ry2 = (ry1 + 0.10).min(0.98);
                                     }
                                     state.overlays.push(UserOverlay {
-                                        page_index: state.current_page,
+                                        page_index,
                                         kind: OverlayKind::SignatureImage(sig_idx),
                                         x1: rx1,
                                         y1: ry1,
@@ -4722,7 +4902,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                                     _ => (OverlayKind::Highlight, ""),
                                 };
                                 state.overlays.push(UserOverlay {
-                                    page_index: state.current_page,
+                                    page_index,
                                     kind,
                                     x1, y1, x2, y2,
                                     points: Vec::new(),
@@ -4827,13 +5007,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let state = &mut *state_ptr;
                 if GetKeyState(VK_CONTROL as i32) < 0 {
                     if wparam == 0x5a || wparam == 0x59 {
-                        state.undo_redo(wparam == 0x59);
-                        state.refresh_view(hwnd,true);
+                        let command = if wparam == 0x59 { IDM_EDIT_REDO } else { IDM_EDIT_UNDO };
+                        handle_menu_command(hwnd, command, state);
                         return 0;
                     }
                     if wparam == 0x50 { handle_menu_command(hwnd,IDM_FILE_PRINT,state); return 0; }
                 }
                 let key = wparam as u16;
+                if key == VK_RETURN && state.begin_inline(hwnd,None) { return 0; }
                 // Backspace/Enter/Escape belong to the IME while a syllable is
                 // being composed; do not edit the already committed query too.
                 if state.input_mode == InputMode::Search && state.search_ime_active {
@@ -4852,11 +5033,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         }
                         VK_TAB => {
                             if let InputMode::EditFormField(cur_idx) = state.input_mode {
+                                let page_index = state.overlays.get(cur_idx).map_or(state.current_page, |o| o.page_index);
                                 let form_indices: Vec<usize> = state
                                     .overlays
                                     .iter()
                                     .enumerate()
-                                    .filter(|(_, o)| o.page_index == state.current_page && o.kind == OverlayKind::FormText)
+                                    .filter(|(_, o)| o.page_index == page_index && o.kind == OverlayKind::FormText)
                                     .map(|(i, _)| i)
                                     .collect();
                                 if !form_indices.is_empty() {
@@ -4889,13 +5071,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                                     let txt = state.text_prompt_buf.trim().to_string();
                                     state.text_prompt_buf.clear();
                                     if !txt.is_empty() && !state.doc.is_null() {
-                                        let page = FPDF_LoadPage(state.doc, state.current_page);
-                                        if !page.is_null() {
-                                            let h = FPDF_GetPageHeight(page);
-                                            AppState::insert_pdf_text_object(state.doc, page, &txt, 60.0, h - 80.0, 14.0);
-                                            FPDFPage_GenerateContent(page);
-                                            FPDF_ClosePage(page);
-                                        }
+                                        let result = bake::Page::load(state.doc, state.current_page)
+                                            .and_then(|page| text::insert(state.doc, &page, &[(&txt, 60.0, 80.0)], 14.0));
+                                        state.status_msg = Some(match result {
+                                            Ok(()) => "텍스트 추가 완료".to_string(),
+                                            Err(err) => format!("텍스트 추가 실패: {}", err),
+                                        });
                                         state.thumb_cache.remove(&state.current_page);
                                     }
                                 }
@@ -5109,6 +5290,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
 
                     draw_page_overlays_and_guides(hdc as *mut c_void, x, y, client_w, client_h, state);
+                    state.draw_blocks(hdc);
                 }
 
                 draw_left_sidebar_panel(hdc as *mut c_void, client_w, client_h, state);
@@ -5151,16 +5333,13 @@ fn main() {
     let initial_pdf = if args.len() > 1 { args[1].clone() } else { "test- .pdf".to_string() };
 
     let mut app_state = AppState::new();
-    if Path::new(&initial_pdf).exists() {
-        let _ = app_state.load_file(&initial_pdf);
-    }
 
     unsafe {
         let hinstance = GetModuleHandleW(null());
         let class_name = to_wstring("DaPDF_WindowClass");
 
         let mut wc: WNDCLASSW = zeroed();
-        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.style = CS_HREDRAW | CS_VREDRAW | windows_sys::Win32::UI::WindowsAndMessaging::CS_DBLCLKS;
         wc.lpfnWndProc = Some(wnd_proc);
         wc.hInstance = hinstance;
         wc.hIcon = LoadIconW(hinstance, 1usize as *const u16);
@@ -5175,7 +5354,7 @@ fn main() {
             0,
             class_name.as_ptr(),
             to_wstring(&format!("DaPDF(v{}) Viewer", APP_VERSION)).as_ptr(),
-            WS_OVERLAPPEDWINDOW,
+            WS_OVERLAPPEDWINDOW | windows_sys::Win32::UI::WindowsAndMessaging::WS_CLIPCHILDREN,
             60,
             60,
             1480,
@@ -5199,9 +5378,12 @@ fn main() {
         app_state.apply_windows_theme(hwnd);
         app_state.refresh_view(hwnd, true);
         ShowWindow(hwnd, SW_SHOW);
+        // After the window exists, so failures and password prompts are visible.
+        if args.len() > 1 || Path::new(&initial_pdf).exists() { app_state.open_path(hwnd, &initial_pdf); }
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if app_state.inline_key(hwnd,&msg) { continue; }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

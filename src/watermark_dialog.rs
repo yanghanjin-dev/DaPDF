@@ -8,10 +8,10 @@ const SS_OWNERDRAW: u32 = 13;
 const SS_CENTER: u32 = 1;
 
 struct DialogState { text:String, settings:Settings, result:Option<(String,Settings)>, doc:*mut c_void, page:i32, pages:i32, ready:bool }
-fn word(data:&mut Vec<u8>,n:u16){data.extend_from_slice(&n.to_le_bytes());}
-fn dword(data:&mut Vec<u8>,n:u32){data.extend_from_slice(&n.to_le_bytes());}
-fn string(data:&mut Vec<u8>,s:&str){for n in s.encode_utf16().chain(Some(0)){word(data,n);}}
-fn control(data:&mut Vec<u8>,id:u16,class:u16,title:&str,r:[u16;4],style:u32){
+pub(super) fn word(data:&mut Vec<u8>,n:u16){data.extend_from_slice(&n.to_le_bytes());}
+pub(super) fn dword(data:&mut Vec<u8>,n:u32){data.extend_from_slice(&n.to_le_bytes());}
+pub(super) fn string(data:&mut Vec<u8>,s:&str){for n in s.encode_utf16().chain(Some(0)){word(data,n);}}
+pub(super) fn control(data:&mut Vec<u8>,id:u16,class:u16,title:&str,r:[u16;4],style:u32){
     while data.len()%4!=0{data.push(0);}dword(data,WS_CHILD|WS_VISIBLE|style);dword(data,0);
     for n in r{word(data,n);}word(data,id);word(data,0xffff);word(data,class);string(data,title);word(data,0);
 }
@@ -45,11 +45,11 @@ fn template()->Vec<u32>{
     add(140,0x82,"",[320,10,326,374],SS_OWNERDRAW);
     add(141,0x80,"|◀",[340,392,40,22],WS_TABSTOP);add(142,0x80,"◀",[385,392,40,22],WS_TABSTOP);
     add(145,0x82,"1 / 1",[435,396,95,18],SS_CENTER);add(143,0x80,"▶",[536,392,40,22],WS_TABSTOP);add(144,0x80,"▶|",[581,392,40,22],WS_TABSTOP);
-    add(209,0x82,"화면 표시용 · 일반 PDF 저장에는 포함되지 않습니다.",[12,430,390,14],0);
+    add(209,0x82,"저장하면 페이지 내용으로 합쳐집니다.",[12,430,390,14],0);
     add(IDOK as u16,0x80,"적용",[480,424,78,20],WS_TABSTOP|BS_DEFPUSHBUTTON as u32);add(IDCANCEL as u16,0x80,"취소",[568,424,78,20],WS_TABSTOP);
     d[8..10].copy_from_slice(&count.to_le_bytes());while d.len()%4!=0{d.push(0);}d.chunks_exact(4).map(|b|u32::from_le_bytes(b.try_into().unwrap())).collect()
 }
-unsafe fn text(hwnd:HWND,id:i32)->String{let len=GetWindowTextLengthW(GetDlgItem(hwnd,id)).max(0).min(4096) as usize;let mut b=vec![0u16;len+1];let n=GetDlgItemTextW(hwnd,id,b.as_mut_ptr(),b.len() as i32);String::from_utf16_lossy(&b[..n as usize])}
+pub(super) unsafe fn text(hwnd:HWND,id:i32)->String{let len=GetWindowTextLengthW(GetDlgItem(hwnd,id)).max(0).min(4096) as usize;let mut b=vec![0u16;len+1];let n=GetDlgItemTextW(hwnd,id,b.as_mut_ptr(),b.len() as i32);String::from_utf16_lossy(&b[..n as usize])}
 unsafe fn set(hwnd:HWND,id:i32,value:&str){SetDlgItemTextW(hwnd,id,to_wstring(value).as_ptr());}
 unsafe fn checked(hwnd:HWND,id:i32)->bool{IsDlgButtonChecked(hwnd,id)==BST_CHECKED}
 unsafe fn check(hwnd:HWND,id:i32,value:bool){CheckDlgButton(hwnd,id,if value{BST_CHECKED}else{BST_UNCHECKED});}

@@ -16,34 +16,27 @@ impl Default for Settings {
 impl AppState {
     fn highlight_marks(&self, selection: &TextSelection, locked_row: bool) -> Vec<UserOverlay> {
         if self.doc.is_null() || selection.text.trim().is_empty() { return Vec::new(); }
-        let page = unsafe { FPDF_LoadPage(self.doc, selection.page_index) };
-        if page.is_null() { return Vec::new(); }
-        let (width, height) = unsafe {
-            let dimensions = (FPDF_GetPageWidth(page), FPDF_GetPageHeight(page));
-            FPDF_ClosePage(page);
-            dimensions
-        };
-        if width <= 0.0 || height <= 0.0 { return Vec::new(); }
+        let Ok(page) = (unsafe { bake::Page::load(self.doc, selection.page_index) }) else { return Vec::new(); };
+        // Displayed coordinates, so rotated and cropped pages follow the text.
+        let displayed = |r: &PdfRect| unsafe { page.displayed_rect(r) };
         let thickness = 0.5 + f64::from(self.highlight_settings.style.half_points) / 20.0;
-        let mut rects = selection.rects.clone();
+        let mut rects: Vec<_> = selection.rects.iter().map(displayed).collect();
         if locked_row {
             let Some(anchor) = self.build_text_selection(selection.page_index, selection.anchor_char, selection.anchor_char)
                 .and_then(|selection| selection.rects.into_iter().next()) else { return Vec::new(); };
-            let center = (anchor.top + anchor.bottom) / 2.0;
-            let mut line = anchor;
-            for r in rects.iter().filter(|r| r.bottom <= center && r.top >= center) {
-                line.left = line.left.min(r.left);
-                line.right = line.right.max(r.right);
+            let mut line = displayed(&anchor);
+            let center = (line[1] + line[3]) / 2.0;
+            for r in rects.iter().filter(|r| r[1] <= center && r[3] >= center) {
+                line[0] = line[0].min(r[0]);
+                line[2] = line[2].max(r[2]);
             }
             rects = vec![line];
         }
-        rects.iter().filter_map(|r| {
-            let center = (r.top + r.bottom) / 2.0;
-            let half_height = (r.top - r.bottom) * thickness / 2.0;
-            let x1 = (r.left / width).clamp(0.0, 1.0);
-            let x2 = (r.right / width).clamp(0.0, 1.0);
-            let y1 = (1.0 - (center + half_height) / height).clamp(0.0, 1.0);
-            let y2 = (1.0 - (center - half_height) / height).clamp(0.0, 1.0);
+        rects.iter().filter_map(|&[left, top, right, bottom]| {
+            let center = (top + bottom) / 2.0;
+            let half_height = (bottom - top) * thickness / 2.0;
+            let (x1, x2) = (left.clamp(0.0, 1.0), right.clamp(0.0, 1.0));
+            let (y1, y2) = ((center - half_height).clamp(0.0, 1.0), (center + half_height).clamp(0.0, 1.0));
             (x1 < x2 && y1 < y2).then_some(UserOverlay {
                 page_index: selection.page_index, kind: OverlayKind::Highlight,
                 x1, y1, x2, y2, points: Vec::new(), label: String::new(), checked: false,
@@ -108,25 +101,13 @@ pub(super) unsafe fn draw(hdc: *mut c_void, x: i32, y: i32, state: &AppState) {
     let preview = if state.active_tool == ActiveTool::Highlight && state.is_dragging {
         state.text_selection.as_ref().map_or_else(Vec::new, |selection| state.highlight_marks(selection, true))
     } else { Vec::new() };
-    for (index, bounds) in [(state.current_page, Some(state.p1_rect_in_bmp)), (state.current_page + 1, state.p2_rect_in_bmp)] {
-        let Some(bounds) = bounds else { continue; };
-        let marks = state.overlays.iter().filter(|mark| state.show_annotations
+    for (index, bounds) in state.visible_pages() {
+        for mark in state.overlays.iter().filter(|mark| state.show_annotations
             && matches!(mark.kind, OverlayKind::Highlight | OverlayKind::AreaHighlight))
-            .chain(&preview).filter(|mark| mark.page_index == index);
-        if marks.clone().next().is_none() { continue; }
-        let page = FPDF_LoadPage(state.doc, index);
-        if page.is_null() { continue; }
-        let (width, height) = (FPDF_GetPageWidth(page), FPDF_GetPageHeight(page));
-        let (w, h) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
-        let (x, y) = (x + bounds.left, y + bounds.top);
-        for mark in marks {
-            let mut a: POINT = zeroed();
-            let mut b: POINT = zeroed();
-            FPDF_PageToDevice(page, 0, 0, w, h, state.rotation, mark.x1 * width, (1.0 - mark.y1) * height, &mut a.x, &mut a.y);
-            FPDF_PageToDevice(page, 0, 0, w, h, state.rotation, mark.x2 * width, (1.0 - mark.y2) * height, &mut b.x, &mut b.y);
+            .chain(&preview).filter(|mark| mark.page_index == index) {
+            let (a, b) = (state.view_pixel(bounds, mark.x1, mark.y1), state.view_pixel(bounds, mark.x2, mark.y2));
             multiply(hdc, RECT { left: x + a.x.min(b.x), top: y + a.y.min(b.y),
                 right: x + a.x.max(b.x), bottom: y + a.y.max(b.y) }, mark.highlight_color);
         }
-        FPDF_ClosePage(page);
     }
 }
