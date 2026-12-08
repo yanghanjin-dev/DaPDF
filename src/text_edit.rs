@@ -43,8 +43,19 @@ impl Bounds {
     }
 }
 
+/// One text object and the copies drawn with it (`layers`): the same glyphs a little offset
+/// or in another colour, such as the shadow and outline effects of HWP, whose characters
+/// PDFium credits to the first copy only.
 #[derive(Clone, PartialEq)]
-struct Run { index: i32, bounds: Bounds, text: String }
+struct Run { index: i32, bounds: Bounds, text: String, layers: Vec<i32> }
+impl Run {
+    /// Page object indices of every copy, in drawing order.
+    fn stack(&self) -> Vec<i32> {
+        let mut all:Vec<i32> = self.layers.iter().copied().chain([self.index]).collect();
+        all.sort_unstable();
+        all
+    }
+}
 #[derive(Clone, PartialEq)]
 struct Line { runs: Vec<Run>, bounds: Bounds, text: String }
 #[derive(Clone, PartialEq)]
@@ -59,6 +70,8 @@ unsafe fn blocks(doc: Handle, index: i32, paragraphs: bool) -> Result<Vec<Block>
     if tp.is_null() { return Err("페이지의 텍스트를 열 수 없습니다".into()); }
     let mut runs = Vec::new();
     let mut rules = Vec::new();
+    // Objects without text of their own, for `attach_layers`.
+    let mut blanks = Vec::new();
     let (w,h) = page.size();
     for i in 0..FPDFPage_CountObjects(page.0) {
         let obj = FPDFPage_GetObject(page.0, i);
@@ -76,12 +89,61 @@ unsafe fn blocks(doc: Handle, index: i32, paragraphs: bool) -> Result<Vec<Block>
         if !(left < right && top < bottom) { continue; }
         let bytes = FPDFTextObj_GetText(obj, tp, null_mut(), 0);
         let mut buf = vec![0; (bytes / 2) as usize];
-        if buf.len() < 2 || FPDFTextObj_GetText(obj, tp, buf.as_mut_ptr(), bytes) != bytes { continue; }
-        let text = String::from_utf16_lossy(&buf[..buf.len()-1]);
-        if !text.is_empty() { runs.push(Run { index:i, bounds:Bounds {left,top,right,bottom}, text }); }
+        let text = if buf.len() >= 2 && FPDFTextObj_GetText(obj, tp, buf.as_mut_ptr(), bytes) == bytes {
+            String::from_utf16_lossy(&buf[..buf.len()-1])
+        } else { String::new() };
+        let run = Run { index:i, bounds:Bounds {left,top,right,bottom}, text, layers:Vec::new() };
+        if run.text.trim().is_empty() { blanks.push(run); } else { runs.push(run); }
     }
     FPDFText_ClosePage(tp);
+    let shapes:HashMap<i32,Shape> = runs.iter().chain(&blanks).map(|r| (r.index,Shape::of(FPDFPage_GetObject(page.0,r.index)))).collect();
+    let rest = attach_layers(&mut runs, blanks, &|i| shapes[&i]);
+    runs.extend(rest.into_iter().filter(|r| !r.text.is_empty()));
     Ok(group(runs, h/w, paragraphs, &rules))
+}
+
+/// What decides whether two text objects draw the same glyphs: font, size, the linear part
+/// of the matrix, where they start (page units) and their size on the page.
+#[derive(Clone, Copy)]
+struct Shape { font: usize, size: f32, linear: [f32;4], origin: (f32,f32), extent: (f32,f32) }
+impl Shape {
+    unsafe fn of(obj:Handle) -> Self {
+        let mut m:bake::Matrix = zeroed();
+        let mut size = 0.;
+        FPDFPageObj_GetMatrix(obj,&mut m);
+        FPDFTextObj_GetFontSize(obj,&mut size);
+        let (mut l,mut b,mut r,mut t) = (0.,0.,0.,0.);
+        FPDFPageObj_GetBounds(obj,&mut l,&mut b,&mut r,&mut t);
+        Self { font:FPDFTextObj_GetFont(obj) as usize, size, linear:[m.a,m.b,m.c,m.d], origin:(m.e,m.f), extent:(r-l,t-b) }
+    }
+    /// Draws the glyphs of `other` at most a fifth of an em away.
+    fn copy_of(&self,other:&Shape) -> Option<f32> {
+        let em = self.size*self.linear[0].hypot(self.linear[1]).max(self.linear[2].hypot(self.linear[3]));
+        let close = |a:f32,b:f32,tolerance:f32| (a-b).abs() <= tolerance;
+        let distance = (self.origin.0-other.origin.0).hypot(self.origin.1-other.origin.1);
+        (self.font==other.font && close(self.size,other.size,1e-3)
+            && self.linear.iter().zip(&other.linear).all(|(&a,&b)| close(a,b,1e-4))
+            && close(self.extent.0,other.extent.0,0.02*other.extent.0.max(1.))
+            && close(self.extent.1,other.extent.1,0.02*other.extent.1.max(1.))
+            && em > 0. && distance <= 0.2*em).then_some(distance)
+    }
+}
+
+/// Makes each object in `blanks` that repeats the glyphs of a run a layer of the nearest such
+/// run, and returns the others.
+fn attach_layers(runs:&mut [Run], blanks:Vec<Run>, shape:&dyn Fn(i32)->Shape) -> Vec<Run> {
+    let mut rest = Vec::new();
+    for blank in blanks {
+        let own = shape(blank.index);
+        let nearest = runs.iter().enumerate()
+            .filter_map(|(k,r)| own.copy_of(&shape(r.index)).map(|d| (k,d)))
+            .min_by(|a,b| a.1.total_cmp(&b.1));
+        match nearest {
+            Some((k,_)) => runs[k].layers.push(blank.index),
+            None => rest.push(blank),
+        }
+    }
+    rest
 }
 
 fn group(mut runs: Vec<Run>, aspect: f64, paragraphs: bool, rules: &[Bounds]) -> Vec<Block> {
@@ -308,7 +370,7 @@ impl AppState {
         let ordinals = text_ordinals(&page);
         let ordinal = |index:i32| ordinals.get(&index).copied().ok_or_else(|| "페이지가 바뀌었습니다. 글을 다시 선택하세요".to_string());
         let mut plan = content::Plan::default();
-        let mut written = String::new();
+        let mut written = Vec::new();
         let (value,(dx,dy)) = match change {
             Change::Move(delta) => (None,delta),
             Change::Replace(value,delta) => (Some(value),delta),
@@ -319,11 +381,11 @@ impl AppState {
             let (x2,y2) = page.to_page(dx,dy);
             let kept:Vec<&str> = value.as_deref().map_or_else(|| block.lines.iter().map(|l| l.text.as_str()).collect(),|v| v.lines().collect());
             for line in block.lines.iter().enumerate().filter(|&(i,l)| kept.get(i)==Some(&l.text.as_str())).map(|(_,l)| l) {
-                for run in &line.runs {
+                for index in line.runs.iter().flat_map(Run::stack) {
                     if legacy {
-                        FPDFPageObj_Transform(FPDFPage_GetObject(page.0,run.index),1.,0.,0.,1.,x2-x,y2-y);
+                        FPDFPageObj_Transform(FPDFPage_GetObject(page.0,index),1.,0.,0.,1.,x2-x,y2-y);
                     } else {
-                        plan.shift.insert(ordinal(run.index)?,(x2-x,y2-y));
+                        plan.shift.insert(ordinal(index)?,(x2-x,y2-y));
                     }
                 }
             }
@@ -377,7 +439,7 @@ enum Change { Move((f64,f64)), Replace(String,(f64,f64)) }
 #[test]
 fn mixed_fonts_form_whole_rows_and_respect_table_rules() {
     let run = |index,left,top,right,bottom,text:&str| Run {
-        index, bounds:Bounds {left,top,right,bottom}, text:text.into()
+        index, bounds:Bounds {left,top,right,bottom}, text:text.into(), layers:Vec::new()
     };
     let runs = vec![
         run(0,0.1,0.10,0.2,0.12,"제목"),
@@ -642,7 +704,7 @@ unsafe fn object_texts(page:&Page) -> Vec<(String,[f32;4])> {
 
 /// Confirms the rewritten page holds exactly the planned text, so a misread content
 /// stream is reported instead of saved.
-unsafe fn verify(doc:Handle,p:i32,staged:&[(String,[f32;4])],originals:usize,added:&str,plan:&content::Plan) -> Result<(),String> {
+unsafe fn verify(doc:Handle,p:i32,staged:&[(String,[f32;4])],originals:usize,added:&[(String,bool)],plan:&content::Plan) -> Result<(),String> {
     let page = Page::load(doc,p)?;
     let actual = object_texts(&page);
     // PDFium cannot extract the text of objects it has not written yet, so new objects are
@@ -652,8 +714,19 @@ unsafe fn verify(doc:Handle,p:i32,staged:&[(String,[f32;4])],originals:usize,add
         (n<originals,text,[r[0]+dx,r[1]+dy,r[2]+dx,r[3]+dy])
     }).collect();
     let squeeze = |s:&str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-    let new_text:String = actual.iter().zip(&expected).filter(|(_,e)| !e.0).map(|((t,_),_)| t.as_str()).collect();
-    let same = actual.len()==expected.len() && squeeze(&new_text)==squeeze(added)
+    let new:Vec<&str> = actual.iter().zip(&expected).filter(|(_,e)| !e.0).map(|((t,_),_)| t.as_str()).collect();
+    // The first copy of the text reads as the new text. PDFium credits repeated glyphs to the
+    // first copy, so the other copies (shadows, outlines) may read as part of their text or none.
+    let read = |base:bool| -> (String,String) {
+        let pick = |list:Vec<&str>| squeeze(&list.concat());
+        (pick(new.iter().zip(added).filter(|(_,a)| a.1==base).map(|(t,_)| *t).collect()),
+         pick(added.iter().filter(|a| a.1==base).map(|a| a.0.as_str()).collect()))
+    };
+    let (main,wanted) = read(true);
+    let (copies,drawn) = read(false);
+    let mut rest = drawn.chars();
+    let same = actual.len()==expected.len() && new.len()==added.len() && main==wanted
+        && copies.chars().all(|c| rest.any(|d| d==c))
         && actual.iter().zip(&expected).all(|((t,a),(original,u,b))|
             (!original || t==*u) && a.iter().zip(b).all(|(x,y)| (x-y).abs()<0.5));
     if same { Ok(()) } else { Err("원본을 손상하지 않고 수정할 수 없어 취소했습니다".into()) }
@@ -769,6 +842,17 @@ unsafe fn line_objects(page:&Page,block:&Block) -> Vec<Vec<Handle>> {
     block.lines.iter().map(|l| l.runs.iter().map(|r| FPDFPage_GetObject(page.0,r.index)).collect()).collect()
 }
 
+/// The copies drawn with the text objects of each line of `block` (see `Run`).
+unsafe fn line_layers(page:&Page,block:&Block) -> Vec<Vec<Handle>> {
+    block.lines.iter().map(|l| l.runs.iter().flat_map(|r| &r.layers).map(|&i| FPDFPage_GetObject(page.0,i)).collect()).collect()
+}
+
+/// Every copy of the first text object of each line of `block`, in drawing order. New text
+/// is drawn once for each, with its offset and colours.
+unsafe fn line_stacks(page:&Page,block:&Block) -> Vec<Vec<Handle>> {
+    block.lines.iter().map(|l| l.runs[0].stack().into_iter().map(|i| FPDFPage_GetObject(page.0,i)).collect()).collect()
+}
+
 /// Draws the lines of `lines` that differ from `block`, `offset` (displayed units) away from
 /// where the line they replace was. Each character keeps the font of its line when that
 /// font's embedded subset has the glyph; otherwise the installed copy of that font, and
@@ -777,9 +861,9 @@ unsafe fn line_objects(page:&Page,block:&Block) -> Vec<Vec<Handle>> {
 /// are added to the page. Returns the text drawn and where the characters of each changed
 /// line are (None for lines left as they were).
 #[allow(clippy::too_many_arguments)]
-unsafe fn typeset(doc:Handle,page:&Page,block:&Block,objects:&[Vec<Handle>],strokes:&[f32],lines:&[String],
-    fonts:&mut Fonts,offset:(f64,f64),placed:&[(f64,f64)],inserted:&mut Vec<Handle>) -> Result<(String,Vec<Option<Caret>>),String> {
-    let mut written = String::new();
+unsafe fn typeset(doc:Handle,page:&Page,block:&Block,objects:&[Vec<Handle>],stacks:&[Vec<Handle>],strokes:&[f32],lines:&[String],
+    fonts:&mut Fonts,offset:(f64,f64),placed:&[(f64,f64)],inserted:&mut Vec<Handle>) -> Result<(Vec<(String,bool)>,Vec<Option<Caret>>),String> {
+    let mut written:Vec<(String,bool)> = Vec::new();
     let mut carets = Vec::new();
     let last = block.lines.len()-1;
     let last_line = &block.lines[last];
@@ -821,18 +905,6 @@ unsafe fn typeset(doc:Handle,page:&Page,block:&Block,objects:&[Vec<Handle>],stro
         let lb = block.lines[source].bounds;
         let mut caret = Caret { top:lb.top+shift+offset.1, bottom:lb.bottom+shift+offset.1, start:place(0.), xs:Vec::new() };
         if text.is_empty() { carets.push(Some(caret)); continue; }
-        let (mut r,mut g,mut b,mut a)=(0,0,0,255);
-        FPDFPageObj_GetFillColor(base,&mut r,&mut g,&mut b,&mut a);
-        // Clipping modes would clip the rest of the page; keep only how the glyphs are painted.
-        let mode = FPDFTextObj_GetTextRenderMode(base).clamp(0,7) % 4;
-        let mut stroke = 0.;
-        let (mut sr,mut sg,mut sb,mut sa)=(0,0,0,255);
-        if matches!(mode,1|2) {
-            FPDFPageObj_GetStrokeWidth(base,&mut stroke);
-            FPDFPageObj_GetStrokeColor(base,&mut sr,&mut sg,&mut sb,&mut sa);
-            // The width is in the user space where the text was drawn; new text has no extra scale.
-            stroke *= strokes.get(source).copied().unwrap_or(1.);
-        }
         let list:Vec<Handle> = candidates(source).into_iter().chain(added.iter().copied()).collect();
         let has = |font:Handle,c:char| fonts.has(font,c);
         let space = list.iter().find(|&&f| has(f,' ')).and_then(|&f| text::advance(f,' ',size)).unwrap_or(size*0.3);
@@ -882,25 +954,46 @@ unsafe fn typeset(doc:Handle,page:&Page,block:&Block,objects:&[Vec<Handle>],stro
         })();
         let (segments,_,positions) = layout(text,tracking)?;
         caret.xs = positions.iter().map(|&(s,e)| (place(s),place(e))).collect();
-        for (font,segment,start) in segments {
-            let obj = FPDFPageObj_CreateTextObj(doc,font,size);
-            if obj.is_null() { return Err("텍스트 객체 생성 실패".into()); }
-            if FPDFText_SetText(obj,to_wstring(&segment).as_ptr())==0 {
-                FPDFPageObj_Destroy(obj);
-                return Err("새 텍스트를 글꼴로 표시할 수 없습니다".into());
-            }
-            FPDFPageObj_SetFillColor(obj,r,g,b,a);
-            if mode!=0 { FPDFTextObj_SetTextRenderMode(obj,mode); }
+        // Each copy of the line (a shadow, an outline) is drawn again, with its own offset
+        // and colours, in the order the originals were drawn.
+        let single = [base];
+        let stack = stacks.get(source).filter(|s| s.contains(&base)).map_or(&single[..],|s| &s[..]);
+        for &layer in stack {
+            let mut lm:bake::Matrix = zeroed();
+            if FPDFPageObj_GetMatrix(layer,&mut lm)==0 { lm = matrix; }
+            let (lx,ly) = (lm.e-matrix.e,lm.f-matrix.f);
+            let (mut r,mut g,mut b,mut a)=(0,0,0,255);
+            FPDFPageObj_GetFillColor(layer,&mut r,&mut g,&mut b,&mut a);
+            // Clipping modes would clip the rest of the page; keep only how the glyphs are painted.
+            let mode = FPDFTextObj_GetTextRenderMode(layer).clamp(0,7) % 4;
+            let mut stroke = 0.;
+            let (mut sr,mut sg,mut sb,mut sa)=(0,0,0,255);
             if matches!(mode,1|2) {
-                FPDFPageObj_SetStrokeWidth(obj,stroke);
-                FPDFPageObj_SetStrokeColor(obj,sr,sg,sb,sa);
+                FPDFPageObj_GetStrokeWidth(layer,&mut stroke);
+                FPDFPageObj_GetStrokeColor(layer,&mut sr,&mut sg,&mut sb,&mut sa);
+                // The width is in the user space where the text was drawn; new text has no extra scale.
+                stroke *= strokes.get(source).copied().unwrap_or(1.);
             }
-            let (ex,ey) = (start*matrix.a,start*matrix.b);
-            FPDFPageObj_Transform(obj,matrix.a.into(),matrix.b.into(),matrix.c.into(),matrix.d.into(),
-                f64::from(matrix.e+ex)+tx,f64::from(matrix.f+ey)+ty);
-            FPDFPage_InsertObject(page.0,obj);
-            inserted.push(obj);
-            written.push_str(&segment);
+            for (font,segment,start) in &segments {
+                let obj = FPDFPageObj_CreateTextObj(doc,*font,size);
+                if obj.is_null() { return Err("텍스트 객체 생성 실패".into()); }
+                if FPDFText_SetText(obj,to_wstring(segment).as_ptr())==0 {
+                    FPDFPageObj_Destroy(obj);
+                    return Err("새 텍스트를 글꼴로 표시할 수 없습니다".into());
+                }
+                FPDFPageObj_SetFillColor(obj,r,g,b,a);
+                if mode!=0 { FPDFTextObj_SetTextRenderMode(obj,mode); }
+                if matches!(mode,1|2) {
+                    FPDFPageObj_SetStrokeWidth(obj,stroke);
+                    FPDFPageObj_SetStrokeColor(obj,sr,sg,sb,sa);
+                }
+                let (ex,ey) = (start*matrix.a,start*matrix.b);
+                FPDFPageObj_Transform(obj,matrix.a.into(),matrix.b.into(),matrix.c.into(),matrix.d.into(),
+                    f64::from(matrix.e+lx+ex)+tx,f64::from(matrix.f+ly+ey)+ty);
+                FPDFPage_InsertObject(page.0,obj);
+                inserted.push(obj);
+                written.push((segment.clone(),layer==base));
+            }
         }
         carets.push(Some(caret));
     }
@@ -917,17 +1010,18 @@ unsafe fn stroke_scales(block:&Block,ctms:&[content::Matrix],ordinal:&dyn Fn(i32
 /// indices of the original text it replaces.
 #[allow(clippy::too_many_arguments)]
 unsafe fn replace(doc:Handle,page:&Page,p:i32,block:&Block,value:&str,ctms:&[content::Matrix],
-    ordinal:&dyn Fn(i32)->Result<usize,String>,legacy:bool,offset:(f64,f64)) -> Result<(Vec<i32>,String),String> {
+    ordinal:&dyn Fn(i32)->Result<usize,String>,legacy:bool,offset:(f64,f64)) -> Result<(Vec<i32>,Vec<(String,bool)>),String> {
     let lines:Vec<String> = value.lines().map(str::to_owned).collect();
     let objects = line_objects(page,block);
+    let stacks = line_stacks(page,block);
     let strokes = stroke_scales(block,ctms,ordinal);
     let mut fonts = Fonts::new(doc,page,p,false);
     // Without content rewriting, kept lines were already moved on the page.
     let placed:Vec<(f64,f64)> = block.lines.iter().enumerate()
         .map(|(i,l)| if legacy && lines.get(i)==Some(&l.text) {offset} else {(0.,0.)}).collect();
-    let (written,_) = typeset(doc,page,block,&objects,&strokes,&lines,&mut fonts,offset,&placed,&mut Vec::new())?;
+    let (written,_) = typeset(doc,page,block,&objects,&stacks,&strokes,&lines,&mut fonts,offset,&placed,&mut Vec::new())?;
     let removed:Vec<i32> = block.lines.iter().enumerate().filter(|&(i,l)| lines.get(i)!=Some(&l.text))
-        .flat_map(|(_,l)| l.runs.iter().map(|r|r.index)).collect();
+        .flat_map(|(_,l)| l.runs.iter().flat_map(Run::stack)).collect();
     if legacy {
         let objects:Vec<Handle> = removed.iter().map(|&i| FPDFPage_GetObject(page.0,i)).collect();
         for obj in objects {
@@ -1023,3 +1117,18 @@ fn probe_inline_session() {
     }
 }
 
+#[test]
+fn shadow_copies_join_their_text() {
+    // HWP draws a shadowed title as offset grey copies and a black copy on top; PDFium
+    // credits the characters to the first copy and reads the others as empty or a space.
+    let shape = |i:i32| {
+        let (dx,font,width) = match i { 0|1|2 => (i as f32*0.3,1,30.), 3 => (0.,1,8.), 4 => (5.,1,30.), _ => (0.,2,30.) };
+        Shape { font, size:267., linear:[0.12,0.,0.,0.12], origin:(100.+dx,500.-dx), extent:(width,30.) }
+    };
+    let run = |index,text:&str| Run { index, bounds:Bounds::default(), text:text.into(), layers:Vec::new() };
+    let mut runs = vec![run(0,"제목")];
+    let rest = attach_layers(&mut runs,vec![run(1,""),run(2," "),run(3," "),run(4,""),run(5,"")],&shape);
+    assert_eq!(runs[0].stack(),[0,1,2]);
+    // A real space, a copy too far away and one in another font stay apart.
+    assert_eq!(rest.iter().map(|r| r.index).collect::<Vec<_>>(),[3,4,5]);
+}

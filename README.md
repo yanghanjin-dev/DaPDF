@@ -1,4 +1,4 @@
-# DaPDF Viewer & Editor v0.1.26
+# DaPDF Viewer & Editor v0.1.27
 
 Rust + Win32 GDI + PDFium 기반 Windows x64 PDF 뷰어 및 실험적 편집 도구입니다.
 
@@ -6,8 +6,8 @@ Rust + Win32 GDI + PDFium 기반 Windows x64 PDF 뷰어 및 실험적 편집 도
 
 Windows x64용 [최신 릴리스](https://github.com/yanghanjin-dev/DaPDF/releases/latest)에서 설치형 또는 포터블을 다운로드할 수 있습니다.
 
-- 설치형: `DaPDF-v0.1.26-win-x64-setup.exe`를 실행하고 UAC 관리자 권한 요청을 승인합니다. 기본 경로는 `C:\Program Files\DaPDF`이며 모든 사용자에게 설치됩니다. 시작 메뉴 바로가기가 생성되고, 바탕화면 바로가기와 PDF 연결 프로그램 등록은 선택할 수 있습니다.
-- 포터블: `DaPDF-v0.1.26-win-x64.zip`을 풀고 `DaPDF.exe`를 실행합니다. 같은 폴더의 `pdfium.dll`, 라이선스 파일과 `licenses/` 폴더를 함께 유지하세요.
+- 설치형: `DaPDF-v0.1.27-win-x64-setup.exe`를 실행하고 UAC 관리자 권한 요청을 승인합니다. 기본 경로는 `C:\Program Files\DaPDF`이며 모든 사용자에게 설치됩니다. 시작 메뉴 바로가기가 생성되고, 바탕화면 바로가기와 PDF 연결 프로그램 등록은 선택할 수 있습니다.
+- 포터블: `DaPDF-v0.1.27-win-x64.zip`을 풀고 `DaPDF.exe`를 실행합니다. 같은 폴더의 `pdfium.dll`, 라이선스 파일과 `licenses/` 폴더를 함께 유지하세요.
 
 제거는 Windows **설정 → 앱 → 설치된 앱 → DaPDF → 제거**, 또는 시작 메뉴의 **DaPDF 제거**를 사용합니다. 제거에도 관리자 권한이 필요합니다. 설치한 프로그램 파일·바로가기·등록 정보가 제거되며, 사용자가 별도로 만든 PDF와 문서는 보존됩니다. PDF 기본 앱은 자동 변경하지 않습니다. 포터블 버전은 설치 목록에 등록되지 않습니다.
 
@@ -39,6 +39,10 @@ Windows x64용 [최신 릴리스](https://github.com/yanghanjin-dev/DaPDF/releas
 - RTF·CSV 변환과 표 인식은 추출 텍스트 기반입니다. 원래 Word·Excel 레이아웃을 보존하지 않습니다. 텍스트 중심 DOCX 내보내기와 Windows OCR을 제공하며 OCR 언어 팩이 필요합니다.
 - 한글 등을 삽입하면 설치된 글꼴에서 사용한 글자만 PDF에 포함합니다. 이모지처럼 지원하지 않는 글자가 있으면 삽입하지 않고 알립니다.
 - 암호 문서는 암호를 입력해 열고, 저장해도 암호가 유지됩니다. 추출·분할한 파일에는 암호가 적용되지 않으며 저장 전에 확인합니다. 새 암호 설정은 제공하지 않습니다. 편집 취소·다시 실행과 종료 시 미저장 변경 확인을 지원합니다.
+
+## v0.1.27 주요 변경 사항
+
+- 한글 문서의 그림자·외곽선 효과처럼 같은 글이 여러 겹으로 그려진 제목도 원본 글꼴·색·그림자를 유지한 채 수정하고 이동합니다. 이전에는 그림자 한 겹만 바뀌어 글자가 겹치거나 적용이 취소되었습니다.
 
 ## v0.1.26 주요 변경 사항
 
@@ -79,7 +83,7 @@ cargo run --release --offline -- "test-한글.pdf"
 
 배포 스크립트는 `VERSION`과 `Cargo.toml`의 일치를 검사하고 회귀 테스트, 릴리스 빌드, 패키징을 수행합니다. `releases/`에 ZIP·설치 EXE와 각각의 SHA256 파일을 생성하며 GitHub에 업로드하지 않습니다. 설치 EXE 제작에는 Inno Setup 컴파일러가 필요합니다. `-SkipInstaller`로 포터블 ZIP만 만들 수 있습니다. 기존 버전 번호를 변경하거나 기존 배포 폴더를 삭제하지 않습니다. 설치 구성과 테스트 방법은 [설치 프로그램 문서](installer/README.md)를 확인하세요.
 
-자세한 변경 사항은 패키지의 `RELEASE-NOTES.md` 또는 소스의 `releases/notes-v0.1.26.md`에서 확인하세요.
+자세한 변경 사항은 패키지의 `RELEASE-NOTES.md` 또는 소스의 `releases/notes-v0.1.27.md`에서 확인하세요.
 
 ## 별도 웹 에디터
 

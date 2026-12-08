@@ -25,6 +25,10 @@ extern "C" {
 struct Preview {
     /// Text objects of each original line; those of changed lines are taken off the page.
     originals: Vec<Vec<Handle>>,
+    /// Copies drawn with the originals of each line (see `Run`), hidden and moved with them.
+    layers: Vec<Vec<Handle>>,
+    /// Every copy of the first object of each line, for `typeset`.
+    stacks: Vec<Vec<Handle>>,
     hidden: Vec<bool>,
     /// Objects drawing the changed lines.
     objects: Vec<Handle>,
@@ -41,8 +45,8 @@ impl Drop for Preview {
     fn drop(&mut self) {
         // Objects taken off the page belong to us; the rest close with the page.
         unsafe {
-            for (objects,&hidden) in self.originals.iter().zip(&self.hidden) {
-                if hidden { for &obj in objects { FPDFPageObj_Destroy(obj); } }
+            for ((objects,layers),&hidden) in self.originals.iter().zip(&self.layers).zip(&self.hidden) {
+                if hidden { for &obj in objects.iter().chain(layers) { FPDFPageObj_Destroy(obj); } }
             }
         }
     }
@@ -57,13 +61,15 @@ impl Preview {
         }
         let page = Page::load(copy.0,p)?;
         let originals = line_objects(&page,block);
-        if originals.iter().flatten().any(|o| o.is_null()) { return Err("페이지가 바뀌었습니다. 글을 다시 선택하세요".into()); }
+        let layers = line_layers(&page,block);
+        let stacks = line_stacks(&page,block);
+        if originals.iter().chain(&layers).flatten().any(|o| o.is_null()) { return Err("페이지가 바뀌었습니다. 글을 다시 선택하세요".into()); }
         let legacy = FPDF_GetSecurityHandlerRevision(copy.0) >= 0;
         let ctms = if legacy { Vec::new() } else { content::text_ctms(&bytes,p).unwrap_or_default() };
         let ordinals = text_ordinals(&page);
         let strokes = stroke_scales(block,&ctms,&|i| ordinals.get(&i).copied().ok_or_else(String::new));
         let fonts = Fonts::new(copy.0,&page,p,true);
-        Ok(Self { hidden:vec![false;originals.len()], originals, objects:Vec::new(), applied:(0.,0.), strokes, fonts,
+        Ok(Self { hidden:vec![false;originals.len()], originals, layers, stacks, objects:Vec::new(), applied:(0.,0.), strokes, fonts,
             page, doc:copy, _bytes:bytes })
     }
 
@@ -76,19 +82,19 @@ impl Preview {
         if delta != self.applied {
             let (x,y) = self.page.to_page(self.applied.0,self.applied.1);
             let (x2,y2) = self.page.to_page(delta.0,delta.1);
-            for &obj in self.originals.iter().flatten() { FPDFPageObj_Transform(obj,1.,0.,0.,1.,x2-x,y2-y); }
+            for &obj in self.originals.iter().chain(&self.layers).flatten() { FPDFPageObj_Transform(obj,1.,0.,0.,1.,x2-x,y2-y); }
             self.applied = delta;
         }
         for (i,line) in block.lines.iter().enumerate() {
             let hide = lines.get(i) != Some(&line.text);
             if hide == self.hidden[i] { continue; }
-            for &obj in &self.originals[i] {
+            for &obj in self.originals[i].iter().chain(&self.layers[i]) {
                 if hide { FPDFPage_RemoveObject(self.page.0,obj); } else { FPDFPage_InsertObject(self.page.0,obj); }
             }
             self.hidden[i] = hide;
         }
         let placed = vec![delta;block.lines.len()];
-        let (_,carets) = typeset(self.doc.0,&self.page,block,&self.originals,&self.strokes,lines,&mut self.fonts,
+        let (_,carets) = typeset(self.doc.0,&self.page,block,&self.originals,&self.stacks,&self.strokes,lines,&mut self.fonts,
             delta,&placed,&mut self.objects)?;
         let tp = FPDFText_LoadPage(self.page.0);
         let result = carets.into_iter().enumerate()
