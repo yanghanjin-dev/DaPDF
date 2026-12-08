@@ -3,7 +3,11 @@ use super::*;
 use bake::Page;
 use std::collections::{BTreeSet,HashSet};
 
+mod format;
+pub(crate) mod props;
 mod session;
+pub(crate) use format::{Align,Edit,Format,Mark};
+use format::Frame;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 type Handle = *mut c_void;
@@ -236,6 +240,7 @@ pub(super) struct Editor {
     drag: Option<(i32, i32)>,
     delta: (f64,f64),
     pub switch_drag: Option<(i32,i32)>,
+    pub panel: props::Panel,
 }
 
 impl Editor {
@@ -334,7 +339,7 @@ impl AppState {
         let Some(block) = self.editor.pages.get(&p).and_then(|v|v.get(i)).cloned() else {return};
         let (target_text,target_x,target_y) = match &change {
             Change::Move((dx,dy)) => (block.text(),block.bounds.left+dx,block.bounds.top+dy),
-            Change::Replace(value,(dx,dy)) => (value.clone(),block.bounds.left+dx,block.bounds.top+dy),
+            Change::Replace(edit,(dx,dy)) => (edit.text.clone(),block.bounds.left+dx,block.bounds.top+dy),
         };
         let result=self.change_block(p,&block,change);
         let applied=result.is_ok();
@@ -379,8 +384,8 @@ impl AppState {
         if (dx,dy) != (0.,0.) {
             let (x,y) = page.to_page(0.,0.);
             let (x2,y2) = page.to_page(dx,dy);
-            let kept:Vec<&str> = value.as_deref().map_or_else(|| block.lines.iter().map(|l| l.text.as_str()).collect(),|v| v.lines().collect());
-            for line in block.lines.iter().enumerate().filter(|&(i,l)| kept.get(i)==Some(&l.text.as_str())).map(|(_,l)| l) {
+            let kept = value.as_ref().map_or_else(|| vec![true;block.lines.len()],|e| format::kept(block,&e.lines(),&e.marks,&e.format));
+            for line in block.lines.iter().zip(&kept).filter(|&(_,&k)| k).map(|(l,_)| l) {
                 for index in line.runs.iter().flat_map(Run::stack) {
                     if legacy {
                         FPDFPageObj_Transform(FPDFPage_GetObject(page.0,index),1.,0.,0.,1.,x2-x,y2-y);
@@ -434,7 +439,7 @@ fn same(a:&Block,b:&Block) -> bool {
             .eq(b.lines.iter().flat_map(|l|&l.runs).map(|r|(r.index,&r.text)))
 }
 
-enum Change { Move((f64,f64)), Replace(String,(f64,f64)) }
+enum Change { Move((f64,f64)), Replace(Edit,(f64,f64)) }
 
 #[test]
 fn mixed_fonts_form_whole_rows_and_respect_table_rules() {
@@ -519,6 +524,121 @@ startxref
     assert_eq!(ctms[0],[0.1,0.,0.,0.1,0.,0.]);
     let texts:Vec<_> = blocks(state.doc,0,false).unwrap().iter().map(Block::text).collect();
     assert!(texts.contains(&"Bold".to_string()) && texts.contains(&"Edited".to_string()));
+    FPDF_CloseDocument(state.doc);
+    state.doc = null_mut();
+}
+
+/// What an object on a page looks like, for checks.
+#[cfg(test)]
+#[derive(Debug)]
+struct Seen { kind:i32, size:f32, color:u32, mode:i32, m:bake::Matrix, bounds:[f32;4], font:String }
+
+#[cfg(test)]
+unsafe fn seen(doc:Handle) -> Vec<Seen> {
+    let page = Page::load(doc,0).unwrap();
+    (0..FPDFPage_CountObjects(page.0)).map(|i| {
+        let obj = FPDFPage_GetObject(page.0,i);
+        let kind = FPDFPageObj_GetType(obj);
+        let mut m:bake::Matrix = zeroed();
+        FPDFPageObj_GetMatrix(obj,&mut m);
+        let (mut r,mut g,mut b,mut a) = (0,0,0,0);
+        FPDFPageObj_GetFillColor(obj,&mut r,&mut g,&mut b,&mut a);
+        let mut bounds = [0f32;4];
+        FPDFPageObj_GetBounds(obj,&mut bounds[0],&mut bounds[1],&mut bounds[2],&mut bounds[3]);
+        let (mut size,mut mode,mut font) = (0.,0,String::new());
+        if kind==1 {
+            FPDFTextObj_GetFontSize(obj,&mut size);
+            size *= m.a.hypot(m.b);
+            mode = FPDFTextObj_GetTextRenderMode(obj);
+            font = text::font_name(FPDFTextObj_GetFont(obj)).unwrap_or_default();
+        }
+        Seen { kind, size, color:(r<<16)|(g<<8)|b, mode, m, bounds, font }
+    }).collect()
+}
+
+/// Character marks and box formats from the properties panel are saved into the page.
+#[cfg(test)]
+pub(super) unsafe fn check_formats() {
+    format::check_frames();
+    let mut state=AppState::new();
+    state.doc=FPDF_CreateNewDocument();
+    state.page_count=1;
+    let page=Page(FPDFPage_New(state.doc,0,600.,800.));
+    text::insert(state.doc,&page,&[("Plain words",60.,90.),("First line",60.,160.),("Second line is longer",60.,178.),
+        ("Turn me",60.,400.),("Panel text",60.,600.)],14.).unwrap();
+    drop(page);
+    state.mark_saved().unwrap();
+    let find = |doc:Handle,text:&str,paragraphs:bool| blocks(doc,0,paragraphs).unwrap().into_iter().find(|b| b.text()==text).unwrap();
+
+    // Size, colour, bold, italic, underline, strikethrough and superscript.
+    let block = find(state.doc,"Plain words",false);
+    let mut marks = vec![vec![Mark::default();11]];
+    for m in &mut marks[0][..5] {
+        *m = Mark { size:Some(20.), color:Some(0xff0000), bold:Some(true), italic:true, underline:true, ..Mark::default() };
+    }
+    marks[0][6].strike = true;
+    marks[0][10].script = 1;
+    state.change_block(0,&block,Change::Replace(Edit { text:"Plain words".into(), marks, format:Format::default() },(0.,0.))).unwrap();
+    let objects = seen(state.doc);
+    let big = objects.iter().find(|o| o.kind==1 && (o.size-20.).abs()<0.01).expect("20 pt text");
+    assert_eq!(big.color,0xff0000);
+    assert_eq!(big.mode,2,"bold is drawn with an outline");
+    assert!(big.m.c > 0.01,"italic slants the glyphs: {:?}",big.m);
+    assert!(objects.iter().any(|o| o.kind==1 && (o.size-14.*0.6).abs()<0.01),"superscript is smaller");
+    let bars:Vec<&Seen> = objects.iter().filter(|o| o.kind==2).collect();
+    assert_eq!(bars.len(),2,"one underline and one strikethrough");
+    assert!(bars.iter().any(|b| b.color==0xff0000));
+
+    // Font, right alignment, line pitch and letter spacing of a paragraph.
+    state.editor.paragraphs = true;
+    let block = find(state.doc,"First line\r\nSecond line is longer",true);
+    let text = "First line\r\nSecond line is longer";
+    let marks = text.lines().map(|l| vec![Mark { font:Some("Arial".into()), ..Mark::default() };l.chars().count()]).collect();
+    let format = Format { align:Some(Align::Right), line:Some(2.), tracking:Some(0.5), ..Format::default() };
+    state.change_block(0,&block,Change::Replace(Edit { text:text.into(), marks, format },(0.,0.))).unwrap();
+    let rows:Vec<&Seen> = seen(state.doc).into_iter().filter(|o| o.kind==1 && o.font.contains("Arial") && o.m.f < 700.).collect::<Vec<_>>()
+        .leak().iter().collect();
+    assert!(!rows.is_empty(),"Arial is embedded");
+    let mut baselines:Vec<f32> = rows.iter().map(|o| o.m.f).collect();
+    baselines.sort_by(f32::total_cmp);
+    baselines.dedup_by(|a,b| (*a-*b).abs()<0.01);
+    assert_eq!(baselines.len(),2,"{:?}",rows.iter().map(|o| (o.m.e,o.m.f,o.size)).collect::<Vec<_>>());
+    assert!((baselines[1]-baselines[0]-28.).abs()<0.05,"double pitch: {baselines:?}");
+    let right = |y:f32| rows.iter().filter(|o| (o.m.f-y).abs()<0.01).map(|o| o.bounds[2]).fold(f32::MIN,f32::max);
+    // Ends meet by advance; the ink of the last glyphs ('e', 'r') differs a little.
+    assert!((right(baselines[0])-right(baselines[1])).abs()<1.,"lines end together {} {}",right(baselines[0]),right(baselines[1]));
+
+    state.editor.paragraphs = false;
+    // A quarter turn and a wider box.
+    let block = find(state.doc,"Turn me",false);
+    let format = Format { turns:1, scale:Some((2.,1.)), ..Format::default() };
+    state.change_block(0,&block,Change::Replace(Edit { text:"Turn me".into(), marks:Vec::new(), format },(0.,0.))).unwrap();
+    let turned:Vec<Seen> = seen(state.doc).into_iter().filter(|o| o.kind==1 && o.m.a.abs()<1e-3).collect();
+    assert!(!turned.is_empty(),"turned text runs down the page");
+    assert!(turned.iter().all(|o| (o.m.b.abs()-2.).abs()<0.01),"twice as wide along the text: {:?}",turned[0].m);
+
+    // The panel's buttons go through the edit session.
+    let hwnd=CreateWindowExW(0,to_wstring("STATIC").as_ptr(),null(),WS_OVERLAPPEDWINDOW,
+        0,0,1200,850,null_mut(),null_mut(),GetModuleHandleW(null()),null());
+    SetWindowLongPtrW(hwnd,GWLP_USERDATA,&mut state as *mut _ as isize);
+    state.read_only=false;
+    state.active_tool=ActiveTool::EditText;
+    state.refresh_view(hwnd,true);
+    state.cache_blocks(0);
+    let i = state.editor.pages[&0].iter().position(|b| b.text()=="Panel text").unwrap();
+    state.editor.selected = Some((0,i));
+    assert!(state.begin_inline(hwnd,None));
+    state.open_panel(hwnd);
+    assert!(state.editor.panel.open && state.editor.panel.width(state.window_dpi) > 0);
+    props::press(&state.editor.panel,"bold");
+    props::press(&state.editor.panel,"grow");
+    props::press(&state.editor.panel,"center");
+    let view = state.editor.session.as_ref().unwrap().view();
+    assert!(view.bold && (view.size-15.).abs()<0.01 && view.align==Some(Align::Center),"{view:?}");
+    assert!(state.finish_inline(hwnd,true));
+    assert!(seen(state.doc).iter().any(|o| o.kind==1 && (o.size-15.).abs()<0.01 && o.mode==2));
+    state.editor.panel.hide();
+    wm::DestroyWindow(hwnd);
     FPDF_CloseDocument(state.doc);
     state.doc = null_mut();
 }
@@ -773,6 +893,10 @@ struct Fonts {
     added: Vec<(text::PdfFont,HashSet<char>)>,
     /// Installed faces a preview loaded whole, with their index in `added`.
     full: Vec<(String,i32,usize)>,
+    /// Installed families picked for characters, with their index in `added`.
+    faces: HashMap<String,usize>,
+    /// Installed family and weight of the document's fonts.
+    installed: HashMap<usize,Option<(String,i32)>>,
     preview: bool,
     _pages: Vec<Page>,
 }
@@ -780,13 +904,45 @@ struct Fonts {
 impl Fonts {
     unsafe fn new(doc:Handle,page:&Page,p:i32,preview:bool) -> Self {
         let (known,_pages) = font_chars(doc,page,p);
-        Self { known, added:Vec::new(), full:Vec::new(), preview, _pages }
+        Self { known, added:Vec::new(), full:Vec::new(), faces:HashMap::new(), installed:HashMap::new(), preview, _pages }
     }
 
     fn has(&self,font:Handle,c:char) -> bool {
         self.known.get(&(font as usize)).is_some_and(|set| set.contains(&c))
             || self.added.iter().any(|(f,set)| f.0==font && set.contains(&c))
     }
+
+    unsafe fn installed(&mut self,font:Handle) -> Option<(String,i32)> {
+        self.installed.entry(font as usize).or_insert_with(|| text::installed_face(font)).clone()
+    }
+
+    /// Loads the installed `family` for `chars` and returns those it cannot draw.
+    unsafe fn face(&mut self,doc:Handle,family:&str,chars:&BTreeSet<char>) -> Result<Vec<char>,String> {
+        let wanted:Vec<char> = chars.iter().copied().collect();
+        let refused = || format!("'{family}' 글꼴은 PDF에 넣을 수 없습니다");
+        let covered:Vec<char> = if self.preview {
+            let i = match self.faces.get(family) {
+                Some(&i) => i,
+                None => {
+                    let font = text::load_full(doc,family,400).ok_or_else(refused)?;
+                    self.added.push((font,HashSet::from([' '])));
+                    self.faces.insert(family.into(),self.added.len()-1);
+                    self.added.len()-1
+                }
+            };
+            let covered = text::coverage(family,400,&wanted);
+            self.added[i].1.extend(covered.iter().copied());
+            covered
+        } else {
+            let (font,covered) = text::load_face(doc,family,400,&wanted).ok_or_else(refused)?;
+            self.added.push((font,covered.iter().copied().collect()));
+            self.faces.insert(family.into(),self.added.len()-1);
+            covered
+        };
+        Ok(wanted.into_iter().filter(|c| !covered.contains(c)).collect())
+    }
+
+    fn face_font(&self,family:&str) -> Option<Handle> { self.faces.get(family).map(|&i| self.added[i].0.0) }
 
     /// Adds fonts for `missing`: the installed copy of `base` first, then a general fallback.
     /// A preview loads the installed face whole once instead of a subset per keystroke.
@@ -860,22 +1016,82 @@ unsafe fn line_stacks(page:&Page,block:&Block) -> Vec<Vec<Handle>> {
     block.lines.iter().map(|l| l.runs[0].stack().into_iter().map(|i| FPDFPage_GetObject(page.0,i)).collect()).collect()
 }
 
-/// Draws the lines of `lines` that differ from `block`, `offset` (displayed units) away from
-/// where the line they replace was. Each character keeps the font of its line when that
-/// font's embedded subset has the glyph; otherwise the installed copy of that font, and
-/// only then a general fallback, draws it. `placed` is how far the objects of each line
-/// were already moved. New objects are pushed to `inserted` as they
-/// are added to the page. Returns the text drawn and where the characters of each changed
-/// line are (None for lines left as they were).
+/// Characters of one line laid out on its baseline, in text units of the line's matrix.
+struct Segment { font:Handle, text:String, start:f32, end:f32, size:f32, rise:f32, mark:Mark, heavy:bool }
+
+/// One changed line, laid out before it is placed.
+struct Laid { source:usize, matrix:bake::Matrix, scale:f64, segments:Vec<Segment>, positions:Vec<(f32,f32)>, end:f32,
+    own:Vec<Handle>, tracking:f32 }
+
+/// Slant of italic text (tan 12°).
+const ITALIC:f32 = 0.2126;
+
+/// Places the characters of `text` after each other: runs sharing a font, size and mark
+/// become one segment. With tracking every character is placed on its own. `pick` names
+/// the font chosen for a character; otherwise the first of `own` that has it draws it.
+#[allow(clippy::too_many_arguments)]
+unsafe fn lay_line(text:&str,mark:&dyn Fn(usize)->Mark,pick:&dyn Fn(usize)->Option<Handle>,own:&[Handle],added:&[Handle],
+    fonts:&Fonts,size:f32,scale:f64,tracking:f32,heavy:bool) -> Result<(Vec<Segment>,f32,Vec<(f32,f32)>),String> {
+    let mut segments:Vec<Segment> = Vec::new();
+    let mut positions = Vec::new();
+    let (mut x,mut end) = (0f32,0f32);
+    for (k,c) in text.chars().enumerate() {
+        let m = mark(k);
+        let base = m.size.map_or(size,|pt| (f64::from(pt)/scale) as f32);
+        let (csize,rise) = match m.script { 1 => (base*0.6,base*0.33), -1 => (base*0.6,-base*0.12), _ => (base,0.) };
+        let chosen = pick(k);
+        let list:Vec<Handle> = match chosen { Some(f) => std::iter::once(f).chain(added.iter().copied()).collect(), None => own.to_vec() };
+        let heavy = heavy && chosen.is_none();
+        let joins = segments.last().is_some_and(|s| s.end==x && tracking==0. && s.size==csize && s.rise==rise && s.mark==m && s.heavy==heavy);
+        let current = segments.last().filter(|_| joins).map(|s| s.font);
+        let font = if c==' ' {
+            // A space needs a glyph only to join neighbours, keep tracking or carry a line.
+            current.filter(|&f| fonts.has(f,' ')).or_else(|| (tracking!=0. || m.underline || m.strike)
+                .then(|| list.iter().copied().find(|&f| fonts.has(f,' '))).flatten())
+        } else { list.iter().copied().find(|&f| fonts.has(f,c)) };
+        let Some(font) = font else {
+            if c==' ' {
+                let space = list.iter().find(|&&f| fonts.has(f,' ')).and_then(|&f| text::advance(f,' ',csize)).unwrap_or(csize*0.3);
+                positions.push((x,x+space));
+                x += space+tracking;
+                continue;
+            }
+            return Err(format!("'{c}' 글자를 표시할 글꼴이 없습니다"));
+        };
+        let width = text::advance(font,c,csize).unwrap_or(csize*0.5);
+        match segments.last_mut() {
+            Some(s) if joins && s.font==font => { s.text.push(c); s.end = x+width; }
+            _ => segments.push(Segment { font, text:c.to_string(), start:x, end:x+width, size:csize, rise, mark:m, heavy }),
+        }
+        positions.push((x,x+width));
+        end = x+width;
+        x = end+tracking;
+    }
+    Ok((segments,end,positions))
+}
+
+/// Draws the lines of `lines` that differ from `block` (or all of them when the box has a
+/// format), `offset` (displayed units) away from where the line they replace was. Each
+/// character keeps the font of its line when that font's embedded subset has the glyph;
+/// otherwise the installed copy of that font, and only then a general fallback, draws it.
+/// `marks` and `format` change the look of characters and of the box. `placed` is how far
+/// the objects of each line were already moved. New objects are pushed to `inserted` as
+/// they are added to the page. Returns the text drawn and where the characters of each
+/// changed line are (None for lines left as they were).
 #[allow(clippy::too_many_arguments)]
 unsafe fn typeset(doc:Handle,page:&Page,block:&Block,objects:&[Vec<Handle>],stacks:&[Vec<Handle>],strokes:&[f32],lines:&[String],
-    fonts:&mut Fonts,offset:(f64,f64),placed:&[(f64,f64)],inserted:&mut Vec<Handle>) -> Result<(Vec<(String,bool)>,Vec<Option<Caret>>),String> {
+    marks:&[Vec<Mark>],format:&Format,fonts:&mut Fonts,offset:(f64,f64),placed:&[(f64,f64)],inserted:&mut Vec<Handle>)
+    -> Result<(Vec<(String,bool)>,Vec<Option<Caret>>),String> {
     let mut written:Vec<(String,bool)> = Vec::new();
     let mut carets = Vec::new();
     let last = block.lines.len()-1;
     let last_line = &block.lines[last];
     let advance = if last > 0 { last_line.bounds.top-block.lines[last-1].bounds.top }
         else { last_line.bounds.height()*1.35 };
+    let kept = format::kept(block,lines,marks,format);
+    let changed = |i:usize| !kept.get(i).copied().unwrap_or(false);
+    let plain = Mark::default();
+    let mark_at = |i:usize,k:usize| marks.get(i).and_then(|m| m.get(k)).unwrap_or(&plain).clone();
     // Original fonts that may draw new text: the line's own first, then the rest of the block.
     let candidates = |source:usize| {
         let mut list:Vec<Handle> = Vec::new();
@@ -885,106 +1101,207 @@ unsafe fn typeset(doc:Handle,page:&Page,block:&Block,objects:&[Vec<Handle>],stac
         }
         list
     };
-    let changed = |i:usize| !(i <= last && lines.get(i) == Some(&block.lines[i].text));
+    let mut bases = Vec::new();
+    for line in objects {
+        let base = line[0];
+        let mut matrix:bake::Matrix = zeroed();
+        let mut size = 0.;
+        if FPDFPageObj_GetMatrix(base,&mut matrix)==0 || FPDFTextObj_GetFontSize(base,&mut size)==0 {
+            return Err("원문 글꼴 정보를 읽을 수 없습니다".into());
+        }
+        bases.push((base,matrix,size));
+    }
+    let scale_of = |m:&bake::Matrix| f64::from(m.a).hypot(m.b.into()).max(1e-9);
+    let heavy:Vec<bool> = bases.iter().map(|&(obj,..)| fonts.installed(FPDFTextObj_GetFont(obj)).is_some_and(|(_,w)| w>=600)).collect();
+    // Installed families chosen for characters: one picked in the panel, or the regular face
+    // of a bold font made plain.
+    let mut picks:Vec<Vec<Option<String>>> = Vec::new();
+    let mut wanted:std::collections::BTreeMap<String,BTreeSet<char>> = Default::default();
     let mut missing = BTreeSet::new();
-    for (i,text) in lines.iter().enumerate().filter(|&(i,_)| changed(i)) {
-        let own = candidates(i.min(last));
-        missing.extend(text.chars().filter(|&c| c!=' ' && !own.iter().any(|&f| fonts.has(f,c))));
+    for (i,text) in lines.iter().enumerate() {
+        if !changed(i) { picks.push(Vec::new()); continue; }
+        let source = i.min(last);
+        let own = candidates(source);
+        let mut row = Vec::new();
+        for (k,c) in text.chars().enumerate() {
+            let m = mark_at(i,k);
+            let pick = match (&m.font,m.bold) {
+                (Some(f),_) => Some(f.to_string()),
+                (None,Some(false)) if heavy[source] => fonts.installed(FPDFTextObj_GetFont(bases[source].0)).map(|(f,_)| f),
+                _ => None,
+            };
+            match &pick {
+                Some(f) => { wanted.entry(f.clone()).or_default().insert(c); }
+                None => if c!=' ' && !own.iter().any(|&f| fonts.has(f,c)) { missing.insert(c); },
+            }
+            row.push(pick);
+        }
+        picks.push(row);
+    }
+    for (family,chars) in &wanted {
+        missing.extend(fonts.face(doc,family,chars)?.into_iter().filter(|&c| c!=' '));
     }
     if !missing.is_empty() { fonts.add(doc,FPDFTextObj_GetFont(objects[0][0]),missing)?; }
     let fonts = &*fonts;
     let added:Vec<Handle> = fonts.added.iter().map(|(f,_)| f.0).collect();
     let (ox,oy) = page.to_page(0.,0.);
 
+    // Lay out every changed line.
+    let mut laid:Vec<Option<Laid>> = Vec::new();
     for (i,text) in lines.iter().enumerate() {
-        if !changed(i) { carets.push(None); continue; }
+        if !changed(i) { laid.push(None); continue; }
         let source = i.min(last);
-        let base = objects[source][0];
-        let mut matrix:bake::Matrix = zeroed();
-        let mut size = 0.;
-        if FPDFPageObj_GetMatrix(base,&mut matrix)==0 || FPDFTextObj_GetFontSize(base,&mut size)==0 {
-            return Err("원문 글꼴 정보를 읽을 수 없습니다".into());
-        }
-        let shift = advance*(i-source) as f64;
-        let moved = placed.get(source).copied().unwrap_or((0.,0.));
-        let (tx,ty) = { let (x,y) = page.to_page(offset.0-moved.0,offset.1-moved.1+shift); (x-ox,y-oy) };
-        let place = |x:f32| page.to_displayed(f64::from(matrix.e+x*matrix.a)+tx,f64::from(matrix.f+x*matrix.b)+ty).0;
-        let lb = block.lines[source].bounds;
-        let mut caret = Caret { top:lb.top+shift+offset.1, bottom:lb.bottom+shift+offset.1, start:place(0.), xs:Vec::new() };
-        if text.is_empty() { carets.push(Some(caret)); continue; }
-        let list:Vec<Handle> = candidates(source).into_iter().chain(added.iter().copied()).collect();
-        let has = |font:Handle,c:char| fonts.has(font,c);
-        let space = list.iter().find(|&&f| has(f,' ')).and_then(|&f| text::advance(f,' ',size)).unwrap_or(size*0.3);
-        // Runs of characters sharing a font, each placed after the advance of the previous ones,
-        // with where each character starts and ends. With extra tracking every character is
-        // placed on its own.
-        type Layout = (Vec<(Handle,String,f32)>,f32,Vec<(f32,f32)>);
-        let layout = |text:&str,tracking:f32| -> Result<Layout,String> {
-            let mut segments:Vec<(Handle,String,f32)> = Vec::new();
-            let mut positions = Vec::new();
-            let (mut x,mut end) = (0f32,0f32);
-            for c in text.chars() {
-                let current = segments.last().filter(|_| end==x && tracking==0.).map(|(f,..)|*f);
-                let font = if c==' ' { current.filter(|&f| has(f,' ')).or_else(|| (tracking!=0.).then(||
-                    list.iter().copied().find(|&f| has(f,' '))).flatten()) }
-                    else { list.iter().copied().find(|&f| has(f,c)) };
-                let Some(font) = font else {
-                    if c==' ' { positions.push((x,x+space)); x += space+tracking; continue; }
-                    return Err(format!("'{c}' 글자를 표시할 글꼴이 없습니다"));
-                };
-                let width = text::advance(font,c,size).unwrap_or(size*0.5);
-                match segments.last_mut() {
-                    Some((f,s,_)) if *f==font && end==x && tracking==0. => s.push(c),
-                    _ => segments.push((font,c.to_string(),x)),
-                }
-                positions.push((x,x+width));
-                end = x+width;
-                x = end+tracking;
-            }
-            Ok((segments,end,positions))
-        };
+        let (_,matrix,size) = bases[source];
+        let scale = scale_of(&matrix);
+        let own:Vec<Handle> = candidates(source).into_iter().chain(added.iter().copied()).collect();
+        let pick = |k:usize| picks[i].get(k).and_then(|f| f.as_deref()).and_then(|f| fonts.face_font(f));
         // Keep the letter spacing of the original line (e.g. HWP's 자간), measured as the
         // difference between its drawn width and the natural width of its glyphs.
-        let tracking = (|| {
-            let original = &block.lines[source];
-            let natural_text = original.text.trim_end();
-            let count = natural_text.chars().count();
-            if count < 4 { return 0.; }
-            let Ok((_,natural,_)) = layout(natural_text,0.) else { return 0. };
-            let mid = (original.bounds.top+original.bounds.bottom)/2.;
-            let (l,r) = (page.to_page(original.bounds.left,mid),page.to_page(original.bounds.right,mid));
-            let scale = f64::from(matrix.a).hypot(matrix.b.into());
-            if scale <= 0. { return 0.; }
-            let drawn = ((r.0-l.0).hypot(r.1-l.1)/scale) as f32;
-            let tracking = (drawn-natural)/(count-1) as f32;
-            if tracking.abs() < size*0.02 { 0. } else { tracking.clamp(-size*0.4,size*0.4) }
-        })();
-        let (segments,_,positions) = layout(text,tracking)?;
-        caret.xs = positions.iter().map(|&(s,e)| (place(s),place(e))).collect();
+        let tracking = match format.tracking {
+            Some(pt) => (pt/scale) as f32,
+            None => (|| {
+                let original = &block.lines[source];
+                let natural_text = original.text.trim_end();
+                let count = natural_text.chars().count();
+                if count < 4 { return 0.; }
+                let Ok((_,natural,_)) = lay_line(natural_text,&|_| Mark::default(),&|_| None,&own,&added,fonts,size,scale,0.,false)
+                    else { return 0. };
+                let mid = (original.bounds.top+original.bounds.bottom)/2.;
+                let (l,r) = (page.to_page(original.bounds.left,mid),page.to_page(original.bounds.right,mid));
+                let drawn = ((r.0-l.0).hypot(r.1-l.1)/scale) as f32;
+                let tracking = (drawn-natural)/(count-1) as f32;
+                if tracking.abs() < size*0.02 { 0. } else { tracking.clamp(-size*0.4,size*0.4) }
+            })(),
+        };
+        let (segments,end,positions) = lay_line(text,&|k| mark_at(i,k),&pick,&own,&added,fonts,size,scale,tracking,heavy[source])?;
+        laid.push(Some(Laid { source, matrix, scale, segments, positions, end, own, tracking }));
+    }
+
+    // Alignment moves each line along its baseline, in page points.
+    let mut along = vec![0f64;lines.len()];
+    if let Some(align) = format.align {
+        let m0 = bases[0].1;
+        let s0 = scale_of(&m0);
+        let u = (f64::from(m0.a)/s0,f64::from(m0.b)/s0);
+        let proj = |(x,y):(f64,f64)| x*u.0+y*u.1;
+        let starts:Vec<f64> = bases.iter().map(|(_,m,_)| proj((m.e.into(),m.f.into()))).collect();
+        let left = starts.iter().copied().fold(f64::MAX,f64::min);
+        let right = block.lines.iter().map(|l| proj(page.to_page(l.bounds.right,(l.bounds.top+l.bounds.bottom)/2.))).fold(f64::MIN,f64::max);
+        // Lines align within the original box; longer ones reach past it.
+        let width = right-left;
+        for (i,slot) in laid.iter_mut().enumerate() {
+            let Some(l) = slot else { continue };
+            if align == Align::Justify {
+                let ends = i+1 >= lines.len() || format::starts_paragraph(&lines[i+1]);
+                let n = lines[i].trim_end().chars().count();
+                let w = f64::from(l.end)*l.scale;
+                if !ends && n > 1 && width > w && w > width*0.5 {
+                    let extra = ((width-w)/l.scale/(n-1) as f64) as f32;
+                    let pick = |k:usize| picks[i].get(k).and_then(|f| f.as_deref()).and_then(|f| fonts.face_font(f));
+                    let size = bases[l.source].2;
+                    let (segments,end,positions) = lay_line(&lines[i],&|k| mark_at(i,k),&pick,&l.own,&added,fonts,size,l.scale,
+                        l.tracking+extra,heavy[l.source])?;
+                    (l.segments,l.end,l.positions) = (segments,end,positions);
+                }
+            }
+            let w = f64::from(l.end)*l.scale;
+            let target = match align { Align::Left | Align::Justify => left, Align::Center => left+(width-w)/2., Align::Right => left+width-w };
+            along[i] = target-starts[l.source];
+        }
+    }
+
+    // Baselines: as drawn, or from the line pitch, with room before paragraphs.
+    let hl = { let p = page.to_page(0.,1.); (p.0-ox).hypot(p.1-oy).max(1e-9) };
+    let size0 = f64::from(bases[0].2)*scale_of(&bases[0].1);
+    // With automatic spacing, a line set larger or smaller than its original moves the
+    // lines below by as much as its size changed.
+    let ratio = |i:usize| -> f64 {
+        let source = i.min(last);
+        let original = f64::from(bases[source].2)*scale_of(&bases[source].1);
+        let largest = (0..lines.get(i).map_or(0,|t| t.chars().count())).map(|k| mark_at(i,k))
+            .map(|m| m.size.map_or(original,f64::from)).fold(0.,f64::max);
+        if largest > 0. && original > 0. { largest/original } else { 1. }
+    };
+    let mut grown = 0.;
+    let mut paragraphs = 0.;
+    let tops:Vec<f64> = (0..lines.len()).map(|i| {
+        if i > 0 && format.line.is_none() {
+            let gap = if i <= last { block.lines[i].bounds.top-block.lines[i-1].bounds.top } else { advance };
+            grown += gap*(ratio(i)-1.);
+        }
+        if i > 0 && format.paragraph != 0. && format::starts_paragraph(&lines[i]) { paragraphs += format.paragraph/hl; }
+        let source = i.min(last);
+        // Pitches are measured between baselines, where the line matrices start.
+        let baseline = |k:usize| { let m = bases[k].1; page.to_displayed(m.e.into(),m.f.into()).1 };
+        let top = match format.line {
+            Some(m) => block.lines[source].bounds.top+baseline(0)+m*size0/hl*i as f64-baseline(source),
+            None => block.lines[source].bounds.top+advance*(i-source) as f64+grown,
+        };
+        top+paragraphs
+    }).collect();
+    let b = block.bounds;
+    let frame = Frame::new(page,Bounds { left:b.left+offset.0, top:b.top+offset.1, right:b.right+offset.0, bottom:b.bottom+offset.1 },format);
+
+    for (i,slot) in laid.into_iter().enumerate() {
+        let Some(l) = slot else { carets.push(None); continue };
+        let (source,matrix) = (l.source,l.matrix);
+        let base = bases[source].0;
+        let shift = tops[i]-block.lines[source].bounds.top;
+        let moved = placed.get(source).copied().unwrap_or((0.,0.));
+        let u = (f64::from(matrix.a)/l.scale,f64::from(matrix.b)/l.scale);
+        let (tx,ty) = { let (x,y) = page.to_page(offset.0-moved.0,offset.1-moved.1+shift); (x-ox+along[i]*u.0,y-oy+along[i]*u.1) };
+        let place = |x:f32| page.to_displayed(f64::from(matrix.e+x*matrix.a)+tx,f64::from(matrix.f+x*matrix.b)+ty).0;
+        let lb = block.lines[source].bounds;
+        let mut caret = Caret { top:lb.top+shift+offset.1, bottom:lb.bottom+shift+offset.1, start:place(0.),
+            xs:l.positions.iter().map(|&(s,e)| (place(s),place(e))).collect() };
+        if !frame.identity && format.upright() {
+            let mid = (caret.top+caret.bottom)/2.;
+            let x = |v:f64| frame.displayed(v,mid).0;
+            caret.xs = caret.xs.iter().map(|&(s,e)| (x(s),x(e))).collect();
+            let (t,b) = (frame.displayed(caret.start,caret.top).1,frame.displayed(caret.start,caret.bottom).1);
+            caret.start = x(caret.start);
+            (caret.top,caret.bottom) = (t.min(b),t.max(b));
+        }
         // Each copy of the line (a shadow, an outline) is drawn again, with its own offset
         // and colours, in the order the originals were drawn.
         let single = [base];
         let stack = stacks.get(source).filter(|s| s.contains(&base)).map_or(&single[..],|s| &s[..]);
+        // The copy drawn last is the face that is seen; a chosen colour paints it.
+        let face = *stack.last().unwrap_or(&base);
         for &layer in stack {
             let mut lm:bake::Matrix = zeroed();
             if FPDFPageObj_GetMatrix(layer,&mut lm)==0 { lm = matrix; }
             let (lx,ly) = (lm.e-matrix.e,lm.f-matrix.f);
-            let (mut r,mut g,mut b,mut a)=(0,0,0,255);
-            FPDFPageObj_GetFillColor(layer,&mut r,&mut g,&mut b,&mut a);
+            let (mut r0,mut g0,mut b0,mut a0)=(0,0,0,255);
+            FPDFPageObj_GetFillColor(layer,&mut r0,&mut g0,&mut b0,&mut a0);
             // Clipping modes would clip the rest of the page; keep only how the glyphs are painted.
-            let mode = FPDFTextObj_GetTextRenderMode(layer).clamp(0,7) % 4;
-            let mut stroke = 0.;
-            let (mut sr,mut sg,mut sb,mut sa)=(0,0,0,255);
-            if matches!(mode,1|2) {
-                FPDFPageObj_GetStrokeWidth(layer,&mut stroke);
-                FPDFPageObj_GetStrokeColor(layer,&mut sr,&mut sg,&mut sb,&mut sa);
+            let mode0 = FPDFTextObj_GetTextRenderMode(layer).clamp(0,7) % 4;
+            let mut stroke0 = 0.;
+            let (mut sr0,mut sg0,mut sb0,mut sa0)=(0,0,0,255);
+            if matches!(mode0,1|2) {
+                FPDFPageObj_GetStrokeWidth(layer,&mut stroke0);
+                FPDFPageObj_GetStrokeColor(layer,&mut sr0,&mut sg0,&mut sb0,&mut sa0);
                 // The width is in the user space where the text was drawn; new text has no extra scale.
-                stroke *= strokes.get(source).copied().unwrap_or(1.);
+                stroke0 *= strokes.get(source).copied().unwrap_or(1.);
             }
-            for (font,segment,start) in &segments {
-                let obj = FPDFPageObj_CreateTextObj(doc,*font,size);
+            for segment in &l.segments {
+                let m = &segment.mark;
+                let own_color = layer==face && m.color.is_some();
+                let (r,g,b,a) = match m.color.filter(|_| layer==face) {
+                    Some(c) => ((c>>16)&0xff,(c>>8)&0xff,c&0xff,a0),
+                    None => (r0,g0,b0,a0),
+                };
+                let (mut mode,mut stroke,mut sc) = (mode0,stroke0,(sr0,sg0,sb0,sa0));
+                if own_color { sc = (r,g,b,sa0); }
+                if m.bold==Some(false) && mode==2 { mode = 0; }
+                if m.bold==Some(true) && !segment.heavy {
+                    // Bold drawn by outlining the glyphs in their own colour.
+                    let extra = (f64::from(segment.size)*l.scale*0.035) as f32;
+                    if mode==0 { mode = 2; stroke = extra; sc = (r,g,b,a); } else if matches!(mode,1|2) { stroke += extra; }
+                }
+                let obj = FPDFPageObj_CreateTextObj(doc,segment.font,segment.size);
                 if obj.is_null() { return Err("텍스트 객체 생성 실패".into()); }
-                if FPDFText_SetText(obj,to_wstring(segment).as_ptr())==0 {
+                if FPDFText_SetText(obj,to_wstring(&segment.text).as_ptr())==0 {
                     FPDFPageObj_Destroy(obj);
                     return Err("새 텍스트를 글꼴로 표시할 수 없습니다".into());
                 }
@@ -992,14 +1309,48 @@ unsafe fn typeset(doc:Handle,page:&Page,block:&Block,objects:&[Vec<Handle>],stac
                 if mode!=0 { FPDFTextObj_SetTextRenderMode(obj,mode); }
                 if matches!(mode,1|2) {
                     FPDFPageObj_SetStrokeWidth(obj,stroke);
-                    FPDFPageObj_SetStrokeColor(obj,sr,sg,sb,sa);
+                    FPDFPageObj_SetStrokeColor(obj,sc.0,sc.1,sc.2,sc.3);
                 }
-                let (ex,ey) = (start*matrix.a,start*matrix.b);
-                FPDFPageObj_Transform(obj,matrix.a.into(),matrix.b.into(),matrix.c.into(),matrix.d.into(),
+                let shear = if m.italic { ITALIC } else { 0. };
+                let (c,d) = (matrix.c+shear*matrix.a,matrix.d+shear*matrix.b);
+                let (ex,ey) = (segment.start*matrix.a+segment.rise*matrix.c,segment.start*matrix.b+segment.rise*matrix.d);
+                FPDFPageObj_Transform(obj,matrix.a.into(),matrix.b.into(),c.into(),d.into(),
                     f64::from(matrix.e+lx+ex)+tx,f64::from(matrix.f+ly+ey)+ty);
+                frame.transform(obj);
                 FPDFPage_InsertObject(page.0,obj);
                 inserted.push(obj);
-                written.push((segment.clone(),layer==base));
+                written.push((segment.text.clone(),layer==base));
+            }
+        }
+        // Underline and strikethrough: thin bars under and through neighbouring segments
+        // that carry them in the same colour and size, across the gaps of letter spacing.
+        let (mut r0,mut g0,mut b0,mut a0)=(0,0,0,255);
+        FPDFPageObj_GetFillColor(face,&mut r0,&mut g0,&mut b0,&mut a0);
+        for underline in [true,false] {
+            let mut k = 0;
+            while k < l.segments.len() {
+                let first = &l.segments[k];
+                let on = |s:&Segment| if underline { s.mark.underline } else { s.mark.strike };
+                if !on(first) { k += 1; continue; }
+                let mut end = first.end;
+                k += 1;
+                while k < l.segments.len() && on(&l.segments[k]) && l.segments[k].mark.color==first.mark.color
+                    && l.segments[k].size==first.size && l.segments[k].rise==first.rise {
+                    end = l.segments[k].end;
+                    k += 1;
+                }
+                let y = if underline { first.rise-first.size*0.14 } else { first.rise+first.size*0.3 };
+                let bar = FPDFPageObj_CreateNewRect(0.,0.,end-first.start,first.size*0.05);
+                if bar.is_null() { return Err("밑줄을 그릴 수 없습니다".into()); }
+                FPDFPath_SetDrawMode(bar,1,0);
+                let (r,g,b) = first.mark.color.map_or((r0,g0,b0),|c| ((c>>16)&0xff,(c>>8)&0xff,c&0xff));
+                FPDFPageObj_SetFillColor(bar,r,g,b,a0);
+                let (ex,ey) = (first.start*matrix.a+y*matrix.c,first.start*matrix.b+y*matrix.d);
+                FPDFPageObj_Transform(bar,matrix.a.into(),matrix.b.into(),matrix.c.into(),matrix.d.into(),
+                    f64::from(matrix.e+ex)+tx,f64::from(matrix.f+ey)+ty);
+                frame.transform(bar);
+                FPDFPage_InsertObject(page.0,bar);
+                inserted.push(bar);
             }
         }
         carets.push(Some(caret));
@@ -1016,19 +1367,19 @@ unsafe fn stroke_scales(block:&Block,ctms:&[content::Matrix],ordinal:&dyn Fn(i32
 /// Adds the new text of `block` to the page, `offset` away, and returns the page object
 /// indices of the original text it replaces.
 #[allow(clippy::too_many_arguments)]
-unsafe fn replace(doc:Handle,page:&Page,p:i32,block:&Block,value:&str,ctms:&[content::Matrix],
+unsafe fn replace(doc:Handle,page:&Page,p:i32,block:&Block,edit:&Edit,ctms:&[content::Matrix],
     ordinal:&dyn Fn(i32)->Result<usize,String>,legacy:bool,offset:(f64,f64)) -> Result<(Vec<i32>,Vec<(String,bool)>),String> {
-    let lines:Vec<String> = value.lines().map(str::to_owned).collect();
+    let lines = edit.lines();
+    let kept = format::kept(block,&lines,&edit.marks,&edit.format);
     let objects = line_objects(page,block);
     let stacks = line_stacks(page,block);
     let strokes = stroke_scales(block,ctms,ordinal);
     let mut fonts = Fonts::new(doc,page,p,false);
     // Without content rewriting, kept lines were already moved on the page.
-    let placed:Vec<(f64,f64)> = block.lines.iter().enumerate()
-        .map(|(i,l)| if legacy && lines.get(i)==Some(&l.text) {offset} else {(0.,0.)}).collect();
-    let (written,_) = typeset(doc,page,block,&objects,&stacks,&strokes,&lines,&mut fonts,offset,&placed,&mut Vec::new())?;
-    let removed:Vec<i32> = block.lines.iter().enumerate().filter(|&(i,l)| lines.get(i)!=Some(&l.text))
-        .flat_map(|(_,l)| l.runs.iter().flat_map(Run::stack)).collect();
+    let placed:Vec<(f64,f64)> = kept.iter().map(|&k| if legacy && k {offset} else {(0.,0.)}).collect();
+    let (written,_) = typeset(doc,page,block,&objects,&stacks,&strokes,&lines,&edit.marks,&edit.format,&mut fonts,offset,&placed,&mut Vec::new())?;
+    let removed:Vec<i32> = block.lines.iter().zip(&kept).filter(|&(_,&k)| !k)
+        .flat_map(|(l,_)| l.runs.iter().flat_map(Run::stack)).collect();
     if legacy {
         let objects:Vec<Handle> = removed.iter().map(|&i| FPDFPage_GetObject(page.0,i)).collect();
         for obj in objects {
@@ -1088,6 +1439,45 @@ fn probe_inline_session() {
         for c in std::env::var("PROBE_TYPE").unwrap_or("새글자".into()).encode_utf16() { wnd_proc(hwnd,WM_CHAR,c as usize,0); }
         println!("typed: {:?} status {:?}", state.editor.session_mut().unwrap().text(), state.status_msg);
         write_bmp(&out.join("1-editing.bmp"),state.bmp_width,state.bmp_height,&state.pixels);
+        // Panel commands, e.g. PROBE_FORMAT=all,bold,grow,red,underline,center,turn.
+        if let Ok(list) = std::env::var("PROBE_FORMAT") {
+            state.open_panel(hwnd);
+            for name in list.split(',') {
+                let command = match name {
+                    "all" => { state.editor.session_mut().unwrap().select_all(); continue; }
+                    "bold" => props::Command::Bold, "italic" => props::Command::Italic,
+                    "underline" => props::Command::Underline, "strike" => props::Command::Strike,
+                    "grow" => props::Command::Grow(4.), "red" => props::Command::Color(0xd02020),
+                    "center" => props::Command::Align(Align::Center), "right" => props::Command::Align(Align::Right),
+                    "turn" => props::Command::Turn(true), "flip" => props::Command::Flip(true),
+                    "wide" => props::Command::Tracking(Some(3.)), "pitch" => props::Command::Line(Some(2.2)),
+                    other if other.starts_with("font=") => props::Command::Font(other[5..].into()),
+                    other => panic!("{other}"),
+                };
+                state.session_format(hwnd,command);
+                println!("{name}: status {:?}", state.status_msg);
+            }
+            println!("view {:?}", state.editor.session.as_ref().unwrap().view());
+            println!("fields {:?}", props::fields(&state.editor.panel));
+            // The panel as drawn.
+            let panel = state.editor.panel.hwnd;
+            let mut r:RECT = zeroed();
+            GetClientRect(panel,&mut r);
+            let dc = GetDC(panel);
+            let mem = windows_sys::Win32::Graphics::Gdi::CreateCompatibleDC(dc);
+            let bmp = CreateCompatibleBitmap(dc,r.right,r.bottom);
+            SelectObject(mem,bmp);
+            wm::SendMessageW(panel,wm::WM_PRINT,mem as usize,(0x4|0x8|0x10) as LPARAM);
+            let mut info:BITMAPINFO=zeroed();
+            info.bmiHeader.biSize=size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth=r.right; info.bmiHeader.biHeight=-r.bottom;
+            info.bmiHeader.biPlanes=1; info.bmiHeader.biBitCount=32;
+            let mut pixels=vec![0u8;(r.right*r.bottom*4) as usize];
+            GetDIBits(mem,bmp,0,r.bottom as u32,pixels.as_mut_ptr() as _,&mut info,DIB_RGB_COLORS);
+            write_bmp(&out.join("panel.bmp"),r.right,r.bottom,&pixels);
+            ReleaseDC(panel,dc);
+        }
+        write_bmp(&out.join("1-formatted.bmp"),state.bmp_width,state.bmp_height,&state.pixels);
         // The overlay (caret, box, handle) drawn over the preview.
         let dc = GetDC(hwnd);
         let mem = windows_sys::Win32::Graphics::Gdi::CreateCompatibleDC(dc);

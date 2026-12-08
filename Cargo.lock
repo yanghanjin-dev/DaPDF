@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "dapdf"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "encoding_rs",
  "lopdf",

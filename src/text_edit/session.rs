@@ -52,7 +52,33 @@ impl Drop for Preview {
     }
 }
 
+/// How an original line is drawn: what the panel shows for its unchanged characters.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Origin { family:String, size:f32, color:u32, bold:bool }
+
 impl Preview {
+    unsafe fn origins(&mut self) -> Vec<Origin> {
+        let mut out = Vec::new();
+        for (i,line) in self.originals.iter().enumerate() {
+            let base = line[0];
+            // Colour and outline of the copy drawn on top (see `Run`).
+            let face = self.stacks.get(i).and_then(|s| s.last()).copied().unwrap_or(base);
+            let font = FPDFTextObj_GetFont(base);
+            let installed = self.fonts.installed(font);
+            let family = installed.as_ref().map(|(f,_)| f.clone()).or_else(|| text::font_name(font)).unwrap_or_default();
+            let mut matrix:bake::Matrix = zeroed();
+            let mut size = 0.;
+            FPDFPageObj_GetMatrix(base,&mut matrix);
+            FPDFTextObj_GetFontSize(base,&mut size);
+            let (mut r,mut g,mut b,mut a) = (0,0,0,255);
+            FPDFPageObj_GetFillColor(face,&mut r,&mut g,&mut b,&mut a);
+            let bold = installed.is_some_and(|(_,w)| w >= 600) || FPDFTextObj_GetTextRenderMode(face) % 4 == 2;
+            let scale = f64::from(matrix.a).hypot(matrix.b.into());
+            out.push(Origin { family, size:((f64::from(size)*scale*100.).round()/100.) as f32, color:(r<<16)|(g<<8)|b, bold });
+        }
+        out
+    }
+
     unsafe fn new(doc:Handle,password:Option<&CStr>,p:i32,block:&Block,paragraphs:bool) -> Result<Self,String> {
         let bytes = annotations::serialize_document(doc,None)?;
         let copy = annotations::PdfDocument::from_bytes_with(&bytes,password)?;
@@ -74,7 +100,7 @@ impl Preview {
     }
 
     /// Shows `lines` `delta` away from where `block` was and returns where each line's characters are.
-    unsafe fn layout(&mut self,block:&Block,lines:&[String],delta:(f64,f64)) -> Result<Vec<Caret>,String> {
+    unsafe fn layout(&mut self,block:&Block,lines:&[String],marks:&[Vec<Mark>],format:&Format,delta:(f64,f64)) -> Result<Vec<Caret>,String> {
         for obj in self.objects.drain(..) {
             FPDFPage_RemoveObject(self.page.0,obj);
             FPDFPageObj_Destroy(obj);
@@ -85,8 +111,9 @@ impl Preview {
             for &obj in self.originals.iter().chain(&self.layers).flatten() { FPDFPageObj_Transform(obj,1.,0.,0.,1.,x2-x,y2-y); }
             self.applied = delta;
         }
-        for (i,line) in block.lines.iter().enumerate() {
-            let hide = lines.get(i) != Some(&line.text);
+        let kept = format::kept(block,lines,marks,format);
+        for i in 0..block.lines.len() {
+            let hide = !kept[i];
             if hide == self.hidden[i] { continue; }
             for &obj in self.originals[i].iter().chain(&self.layers[i]) {
                 if hide { FPDFPage_RemoveObject(self.page.0,obj); } else { FPDFPage_InsertObject(self.page.0,obj); }
@@ -94,8 +121,8 @@ impl Preview {
             self.hidden[i] = hide;
         }
         let placed = vec![delta;block.lines.len()];
-        let (_,carets) = typeset(self.doc.0,&self.page,block,&self.originals,&self.stacks,&self.strokes,lines,&mut self.fonts,
-            delta,&placed,&mut self.objects)?;
+        let (_,carets) = typeset(self.doc.0,&self.page,block,&self.originals,&self.stacks,&self.strokes,lines,marks,format,
+            &mut self.fonts,delta,&placed,&mut self.objects)?;
         let tp = FPDFText_LoadPage(self.page.0);
         let result = carets.into_iter().enumerate()
             .map(|(i,caret)| caret.unwrap_or_else(|| self.original_caret(tp,block,i,delta))).collect();
@@ -140,7 +167,8 @@ impl Preview {
 }
 
 type Position = (usize,usize);
-type Snapshot = (Vec<Vec<char>>,Position,(f64,f64));
+#[derive(Clone, PartialEq)]
+struct Snapshot { lines:Vec<Vec<char>>, marks:Vec<Vec<Mark>>, caret:Position, delta:(f64,f64), format:Format }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Drag { Select, Move { start:(i32,i32), offset:(f64,f64) } }
@@ -152,6 +180,11 @@ pub(crate) struct Session {
     pub page: i32,
     block: Block,
     lines: Vec<Vec<char>>,
+    /// Look of each character of `lines`.
+    marks: Vec<Vec<Mark>>,
+    format: Format,
+    /// How each original line is drawn, for the properties panel.
+    origins: Vec<Origin>,
     caret: Position,
     anchor: Position,
     composition: String,
@@ -170,6 +203,27 @@ pub(crate) struct Session {
 impl Session {
     pub fn text(&self) -> String {
         self.lines.iter().map(|l| l.iter().collect::<String>()).collect::<Vec<_>>().join("\r\n")
+    }
+
+    fn edit(&self) -> Edit { Edit { text:self.text(), marks:self.marks.clone(), format:self.format.clone() } }
+
+    /// Marks of the shown lines: the composition looks like the text it is typed into.
+    fn shown_marks(&self) -> Vec<Vec<Mark>> {
+        let mut marks = self.marks.clone();
+        if !self.composition.is_empty() {
+            let (l,c) = self.caret;
+            let m = self.typing_mark();
+            for _ in self.composition.chars() { marks[l].insert(c,m.clone()); }
+        }
+        marks
+    }
+
+    /// Mark of a character typed at the caret: that of the character before it, or after it.
+    fn typing_mark(&self) -> Mark {
+        let (l,c) = self.caret;
+        let row = &self.marks[l];
+        c.checked_sub(1).and_then(|k| row.get(k)).or_else(|| row.get(c)).cloned()
+            .or_else(|| (0..l).rev().find_map(|k| self.marks[k].last().cloned())).unwrap_or_default()
     }
 
     fn shown(&self) -> Vec<String> {
@@ -205,9 +259,13 @@ impl Session {
         let (a,b) = self.ordered();
         if a == b { return false; }
         let tail:Vec<char> = self.lines[b.0][b.1..].to_vec();
+        let marks:Vec<Mark> = self.marks[b.0][b.1..].to_vec();
         self.lines[a.0].truncate(a.1);
         self.lines[a.0].extend(tail);
         self.lines.drain(a.0+1..=b.0);
+        self.marks[a.0].truncate(a.1);
+        self.marks[a.0].extend(marks);
+        self.marks.drain(a.0+1..=b.0);
         self.caret = a;
         self.anchor = a;
         true
@@ -215,6 +273,7 @@ impl Session {
 
     fn insert(&mut self,text:&str) {
         self.delete_selection();
+        let mark = self.typing_mark();
         for c in text.chars() {
             let (l,col) = self.caret;
             match c {
@@ -222,11 +281,13 @@ impl Session {
                 '\n' if self.multiline => {
                     let rest = self.lines[l].split_off(col);
                     self.lines.insert(l+1,rest);
+                    let rest = self.marks[l].split_off(col);
+                    self.marks.insert(l+1,rest);
                     self.caret = (l+1,0);
                 }
-                '\n' | '\t' => { self.lines[l].insert(col,' '); self.caret.1 += 1; }
+                '\n' | '\t' => { self.lines[l].insert(col,' '); self.marks[l].insert(col,mark.clone()); self.caret.1 += 1; }
                 c if c.is_control() => {}
-                c => { self.lines[l].insert(col,c); self.caret.1 += 1; }
+                c => { self.lines[l].insert(col,c); self.marks[l].insert(col,mark.clone()); self.caret.1 += 1; }
             }
         }
         self.anchor = self.caret;
@@ -234,19 +295,66 @@ impl Session {
 
     pub(super) fn stop_drag(&mut self) { self.drag = None; }
 
-    fn snapshot(&self) -> Snapshot { (self.lines.clone(),self.caret,self.delta) }
+    fn snapshot(&self) -> Snapshot {
+        Snapshot { lines:self.lines.clone(), marks:self.marks.clone(), caret:self.caret, delta:self.delta, format:self.format.clone() }
+    }
 
-    fn restore(&mut self,(lines,caret,delta):Snapshot) {
-        self.lines = lines;
-        self.caret = caret;
-        self.anchor = caret;
-        self.delta = delta;
+    fn restore(&mut self,s:Snapshot) {
+        self.lines = s.lines;
+        self.marks = s.marks;
+        self.caret = s.caret;
+        self.anchor = s.caret;
+        self.delta = s.delta;
+        self.format = s.format;
     }
 
     pub fn select_all(&mut self) {
         self.anchor = (0,0);
         let last = self.lines.len()-1;
         self.caret = (last,self.lines[last].len());
+    }
+
+    /// The selected characters, or all of them when nothing is selected, restyled by `f`.
+    fn restyle(&mut self,f:impl Fn(&Origin,&mut Mark)) {
+        let (a,b) = self.ordered();
+        let all = a == b;
+        let last = self.origins.len().saturating_sub(1);
+        for (l,row) in self.marks.iter_mut().enumerate() {
+            let origin = self.origins.get(l.min(last)).cloned().unwrap_or_default();
+            for (c,m) in row.iter_mut().enumerate() {
+                if all || ((l,c) >= a && (l,c) < b) { f(&origin,m); }
+            }
+        }
+    }
+
+    /// Style at the start of the selection or before the caret, and the box's format.
+    pub(crate) fn view(&self) -> props::View {
+        let (a,b) = self.ordered();
+        let (line,mark) = if a != b {
+            (a.0,self.marks[a.0].get(a.1).cloned().unwrap_or_else(|| self.typing_mark()))
+        } else { (self.caret.0,self.typing_mark()) };
+        let origin = self.origins.get(line.min(self.origins.len().saturating_sub(1))).cloned().unwrap_or_default();
+        let (wl,hl) = unsafe { self.frame().units() };
+        let bounds = self.block.bounds;
+        let first = self.origins.first().map_or(1.,|o| f64::from(o.size).max(0.1));
+        let line_pitch = self.format.line.or_else(|| (self.block.lines.len() > 1).then(|| {
+            (self.block.lines[1].bounds.top-self.block.lines[0].bounds.top)*hl/first
+        }));
+        let (sx,sy) = self.format.scale.unwrap_or((1.,1.));
+        let cm = |points:f64| (points/72.*2.54*100.).round()/100.;
+        props::View {
+            family:mark.font.as_deref().map_or(origin.family.clone(),str::to_owned),
+            size:mark.size.unwrap_or(origin.size),
+            color:mark.color.unwrap_or(origin.color),
+            bold:mark.bold.unwrap_or(origin.bold),
+            italic:mark.italic, underline:mark.underline, strike:mark.strike, script:mark.script,
+            align:self.format.align,
+            line:line_pitch.map(|v| (v*100.).round()/100.),
+            paragraph:self.format.paragraph,
+            tracking:self.format.tracking,
+            width:cm((bounds.right-bounds.left)*wl*sx),
+            height:cm((bounds.bottom-bounds.top)*hl*sy),
+        }
     }
 
     /// Start and end of the word at `p`.
@@ -291,12 +399,23 @@ impl Session {
             let line = Bounds { left:l.min(r), top:c.top, right:l.max(r), bottom:c.bottom };
             b = Some(b.map_or(line,|b| b.union(line)));
         }
-        b.unwrap_or(self.block.bounds)
+        let b = b.unwrap_or(self.block.bounds);
+        if self.format.upright() { return b; }
+        // Turned text: carets are laid out upright; the box turns with the text.
+        unsafe { self.frame().bounds(b) }
+    }
+
+    /// The box's format as a map of displayed positions.
+    unsafe fn frame(&self) -> Frame {
+        let b = self.block.bounds;
+        let (dx,dy) = self.delta;
+        Frame::new(&self.preview.page,Bounds { left:b.left+dx, top:b.top+dy, right:b.right+dx, bottom:b.bottom+dy },&self.format)
     }
 
     unsafe fn layout(&mut self) -> Result<(),String> {
         let shown = self.shown();
-        self.carets = self.preview.layout(&self.block,&shown,self.delta)?;
+        let marks = self.shown_marks();
+        self.carets = self.preview.layout(&self.block,&shown,&marks,&self.format,self.delta)?;
         Ok(())
     }
 }
@@ -315,17 +434,115 @@ impl AppState {
     unsafe fn rerender(&mut self,hwnd:HWND) {
         self.pixels.clear();
         self.refresh_view(hwnd,false);
+        self.sync_panel();
+    }
+
+    /// Applies a change asked for in the properties panel.
+    pub(crate) unsafe fn session_format(&mut self,hwnd:HWND,command:props::Command) {
+        use props::Command as C;
+        let Some(s) = self.editor.session.as_ref() else { return };
+        let view = s.view();
+        let page = s.page;
+        let bounds = s.bounds();
+        let (base_w,base_h) = { let (sx,sy) = s.format.scale.unwrap_or((1.,1.)); (view.width/sx,view.height/sy) };
+        // Text area of the page: the union of its text blocks.
+        self.cache_blocks(page);
+        let area = self.editor.pages[&page].iter().map(|b| b.bounds).reduce(Bounds::union).unwrap_or(bounds);
+        self.settle_composition(hwnd,true);
+        self.session_edit(hwnd,false,|s| match command {
+            C::Font(f) => { let f:std::rc::Rc<str> = f.into(); s.restyle(|_,m| m.font = Some(f.clone())); }
+            C::Size(v) => s.restyle(|_,m| m.size = Some(v)),
+            C::Grow(d) => s.restyle(|o,m| m.size = Some((m.size.unwrap_or(o.size)+d).clamp(1.,500.))),
+            C::Color(c) => s.restyle(|_,m| m.color = Some(c)),
+            C::Bold => s.restyle(|_,m| m.bold = Some(!view.bold)),
+            C::Italic => s.restyle(|_,m| m.italic = !view.italic),
+            C::Underline => s.restyle(|_,m| m.underline = !view.underline),
+            C::Strike => s.restyle(|_,m| m.strike = !view.strike),
+            C::Superscript => s.restyle(|_,m| m.script = if view.script==1 {0} else {1}),
+            C::Subscript => s.restyle(|_,m| m.script = if view.script==-1 {0} else {-1}),
+            C::Align(a) => s.format.align = Some(a),
+            C::Line(v) => s.format.line = v,
+            C::Paragraph(v) => s.format.paragraph = v.max(0.),
+            C::Tracking(v) => s.format.tracking = v,
+            C::Width(cm) => { let (_,sy) = s.format.scale.unwrap_or((1.,1.)); s.format.scale = Some((cm/base_w.max(1e-6),sy)); }
+            C::Height(cm) => { let (sx,_) = s.format.scale.unwrap_or((1.,1.)); s.format.scale = Some((sx,cm/base_h.max(1e-6))); }
+            C::Turn(right) => s.format.turns = (s.format.turns+if right {1} else {3})%4,
+            // Mirroring what is shown: on turned text the other axis of the original.
+            C::Flip(across) => if across == s.format.upright() { s.format.flip.0 = !s.format.flip.0 } else { s.format.flip.1 = !s.format.flip.1 },
+            C::Place(edge) => {
+                let (dx,dy) = match edge {
+                    0 => (area.left-bounds.left,0.),
+                    1 => ((area.left+area.right-bounds.left-bounds.right)/2.,0.),
+                    2 => (area.right-bounds.right,0.),
+                    3 => (0.,area.top-bounds.top),
+                    4 => (0.,(area.top+area.bottom-bounds.top-bounds.bottom)/2.),
+                    _ => (0.,area.bottom-bounds.bottom),
+                };
+                s.delta = (s.delta.0+dx,s.delta.1+dy);
+            }
+        });
+        self.sync_panel();
+        InvalidateRect(hwnd,null(),0);
+    }
+
+    /// Right-click on the edited text (or a text box in edit mode): edit commands and properties.
+    pub(crate) unsafe fn session_menu(&mut self,hwnd:HWND,x:i32,y:i32) -> bool {
+        if self.editor.session.is_some() {
+            if self.session_zone(x,y).is_none() { return false; }
+        } else {
+            if !self.block_active() { return false; }
+            let Some((page,px,py)) = self.page_point(x,y) else { return false };
+            self.cache_blocks(page);
+            let Some(i) = self.editor.pages[&page].iter().rposition(|b| b.bounds.contains(px,py)) else { return false };
+            self.editor.selected = Some((page,i));
+            if !self.begin_inline(hwnd,Some((x,y))) { return true; }
+        }
+        let selected = self.editor.session.as_ref().is_some_and(|s| { let (a,b) = s.ordered(); a != b });
+        let menu = wm::CreatePopupMenu();
+        let item = |id:usize,label:&str,on:bool| {
+            wm::AppendMenuW(menu,wm::MF_STRING|if on {0} else {wm::MF_GRAYED},id,to_wstring(label).as_ptr());
+        };
+        item(1,"자르기\tCtrl+X",selected);
+        item(2,"복사\tCtrl+C",selected);
+        item(3,"붙여넣기\tCtrl+V",true);
+        item(4,"삭제\tDel",selected);
+        wm::AppendMenuW(menu,wm::MF_SEPARATOR,0,null());
+        item(5,"모두 선택\tCtrl+A",true);
+        wm::AppendMenuW(menu,wm::MF_SEPARATOR,0,null());
+        item(6,"속성",true);
+        let mut pt = POINT { x, y };
+        windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd,&mut pt);
+        let picked = wm::TrackPopupMenu(menu,wm::TPM_RETURNCMD|wm::TPM_NONOTIFY,pt.x,pt.y,0,hwnd,null());
+        wm::DestroyMenu(menu);
+        let Some(s) = self.editor.session.as_mut() else { return true };
+        match picked {
+            1 | 2 => {
+                set_clipboard_unicode_text(hwnd,&s.selected());
+                if picked == 1 { self.session_edit(hwnd,false,|s| { s.delete_selection(); }); }
+            }
+            3 => if let Some(text) = get_clipboard_unicode_text(hwnd) { self.session_edit(hwnd,false,|s| s.insert(&text)); },
+            4 => self.session_edit(hwnd,false,|s| { s.delete_selection(); }),
+            5 => { s.select_all(); s.typing = false; }
+            6 => self.open_panel(hwnd),
+            _ => {}
+        }
+        self.sync_panel();
+        InvalidateRect(hwnd,null(),0);
+        true
     }
 
     pub(crate) unsafe fn begin_inline(&mut self,owner:HWND,click:Option<(i32,i32)>) -> bool {
         if !self.block_active() || self.editor.session.is_some() { return false; }
         let Some((page,i)) = self.editor.selected else { return false };
         let Some(block) = self.editor.pages.get(&page).and_then(|v| v.get(i)).cloned() else { return false };
-        let preview = match Preview::new(self.doc,self.password.as_deref(),page,&block,self.editor.paragraphs) {
+        let mut preview = match Preview::new(self.doc,self.password.as_deref(),page,&block,self.editor.paragraphs) {
             Ok(p) => p,
             Err(e) => { self.status_msg = Some(e); InvalidateRect(owner,null(),0); return false; }
         };
-        let mut session = Session { page, lines:block.lines.iter().map(|l| l.text.chars().collect()).collect(), block,
+        let origins = preview.origins();
+        let lines:Vec<Vec<char>> = block.lines.iter().map(|l| l.text.chars().collect()).collect();
+        let marks = lines.iter().map(|l| vec![Mark::default();l.len()]).collect();
+        let mut session = Session { page, lines, marks, format:Format::default(), origins, block,
             caret:(0,0), anchor:(0,0), composition:String::new(), undo:Vec::new(), redo:Vec::new(), typing:false,
             carets:Vec::new(), delta:(0.,0.), drag:None, blink:true, multiline:self.editor.paragraphs, preview };
         if let Err(e) = session.layout() { self.status_msg = Some(e); InvalidateRect(owner,null(),0); return false; }
@@ -348,11 +565,13 @@ impl AppState {
         if self.editor.session.is_none() { return true; }
         self.settle_composition(owner,apply);
         let session = self.editor.session.as_ref().unwrap();
-        let (value,delta,page,block) = (session.text(),session.delta,session.page,session.block.clone());
+        let (edit,delta,page,block) = (session.edit(),session.delta,session.page,session.block.clone());
+        let value = edit.text.clone();
         let original = block.text();
-        let changed = apply && (value != original || delta != (0.,0.));
+        let styled = edit.styled();
+        let changed = apply && (value != original || delta != (0.,0.) || styled);
         if changed {
-            let change = if value == original { Change::Move(delta) } else { Change::Replace(value.clone(),delta) };
+            let change = if value == original && !styled { Change::Move(delta) } else { Change::Replace(edit,delta) };
             if let Err(message) = self.change_block(page,&block,change) {
                 self.status_msg = Some(message);
                 InvalidateRect(owner,null(),0);
@@ -362,6 +581,7 @@ impl AppState {
         self.editor.session = None;
         self.status_msg = Some(if changed {"텍스트 변경 완료"} else {"편집 모드"}.into());
         self.refresh_view(owner,true);
+        self.sync_panel();
         if changed && !value.is_empty() {
             self.reselect(page,&value,block.bounds.left+delta.0,block.bounds.top+delta.1);
             InvalidateRect(owner,null(),0);
@@ -388,7 +608,7 @@ impl AppState {
         let Some(s) = self.editor.session.as_mut() else { return };
         let before = s.snapshot();
         change(s);
-        if s.lines == before.0 && s.delta == before.2 { s.blink = true; InvalidateRect(hwnd,null(),0); return; }
+        if s.snapshot() == (Snapshot { caret:s.caret, ..before.clone() }) { s.blink = true; InvalidateRect(hwnd,null(),0); return; }
         if !(typing && s.typing) { s.undo.push(before.clone()); }
         s.redo.clear();
         s.typing = typing;
@@ -444,6 +664,7 @@ impl AppState {
     /// Text position nearest to a client point.
     fn session_hit(&self,x:i32,y:i32) -> Option<Position> {
         let s = self.editor.session.as_ref()?;
+        if !s.format.upright() { return None; }
         let (px,py) = self.page_point_in(s.page,x,y)?;
         let line = (0..s.carets.len().min(s.lines.len())).min_by(|&a,&b| {
             let d = |c:&Caret| if py < c.top {c.top-py} else if py > c.bottom {py-c.bottom} else {0.};
@@ -487,6 +708,7 @@ impl AppState {
                 let s = self.editor.session.as_mut().unwrap();
                 if let Some(p) = hit { s.caret = p; }
                 if finish { s.drag = None; ReleaseCapture(); }
+                self.sync_panel();
                 InvalidateRect(hwnd,null(),0);
             }
             Drag::Move { start, .. } => {
@@ -583,9 +805,10 @@ impl AppState {
             }
             0x5A | 0x59 if ctrl => {
                 let redo = key==0x59;
+                let now = s.snapshot();
                 let (from,to) = if redo {(&mut s.redo,&mut s.undo)} else {(&mut s.undo,&mut s.redo)};
                 if let Some(state) = from.pop() {
-                    to.push((s.lines.clone(),s.caret,s.delta));
+                    to.push(now);
                     s.restore(state);
                     s.typing = false;
                     if let Err(e) = s.layout() { self.status_msg = Some(e); }
@@ -601,6 +824,7 @@ impl AppState {
                 && (MapVirtualKeyW(key as u32,2) != 0 || (0x60..=0x6F).contains(&key)) => return true,
             _ => return !self.finish_inline(hwnd,true),
         }
+        self.sync_panel();
         InvalidateRect(hwnd,null(),0);
         true
     }
@@ -682,7 +906,8 @@ impl AppState {
         let saved = SaveDC(dc);
         IntersectClipRect(dc,self.last_draw_x+area.left,self.last_draw_y+area.top-toolbar_scale(26,self.window_dpi),
             self.last_draw_x+area.right,self.last_draw_y+area.bottom);
-        let moving = matches!(s.drag,Some(Drag::Move { .. }));
+        // Turned text has no upright caret to show.
+        let moving = matches!(s.drag,Some(Drag::Move { .. })) || !s.format.upright();
         // Selection: a light tint that keeps the glyphs readable.
         let (a,b) = s.ordered();
         if a != b && !moving {

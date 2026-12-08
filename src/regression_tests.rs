@@ -229,6 +229,7 @@ fn pdf_open_render_search_edit_save_roundtrip() {
     check_text_insertion();
     unsafe { text_edit::check_roundtrip(); }
     unsafe { text_edit::check_original_stream_kept(); }
+    unsafe { text_edit::check_formats(); }
     check_protected_documents();
     check_view_geometry();
     let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/regression-output");

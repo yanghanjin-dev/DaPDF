@@ -2165,7 +2165,7 @@ impl AppState {
             return;
         }
         let sb_w = self.sidebar_offset();
-        let canvas_w = (client_w - sb_w).max(50);
+        let canvas_w = (client_w - sb_w - self.editor.panel.width(self.window_dpi)).max(50);
         let viewport_h = (client_h - self.top_bar_offset() - self.bottom_bar_offset()).max(50);
 
         unsafe {
@@ -2404,7 +2404,7 @@ impl AppState {
     }
 
     fn refresh_view(&mut self, hwnd: HWND, force_rerender: bool) {
-        unsafe { self.update_toolbar_layout(hwnd); }
+        unsafe { self.update_toolbar_layout(hwnd); self.place_panel(hwnd); }
         if force_rerender {
             self.editor.invalidate();
             self.pixels.clear();
@@ -4401,6 +4401,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 state.sidebar_width = state.sidebar_width.min((width - state.sidebar_rail_width() - 160).max(200));
                 state.pixels.clear();
                 state.render_current_page(width, height);
+                state.place_panel(hwnd);
                 update_window_title(hwnd, state);
                 InvalidateRect(hwnd, null(), 0);
             }
@@ -4425,6 +4426,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_RBUTTONDOWN => {
             if !state_ptr.is_null() {
                 let state = &mut *state_ptr;
+                let (x, y) = ((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32);
+                if state.session_menu(hwnd, x, y) { return 0; }
                 if state.text_selection.is_some() {
                     let hpopup = CreatePopupMenu();
                     let w_copy = to_wstring("복사 (Ctrl+C)");
@@ -5245,7 +5248,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
 
                 if !state.pixels.is_empty() && state.bmp_width > 0 && state.bmp_height > 0 {
-                    let canvas_w = (client_w - sb_w).max(1);
+                    let canvas_w = (client_w - sb_w - state.editor.panel.width(state.window_dpi)).max(1);
                     let x = sb_w + (canvas_w - state.bmp_width) / 2 + state.pan_x;
                     let y = top_off + (viewport_h - state.bmp_height) / 2 + state.pan_y;
                     state.last_draw_x = x;
