@@ -57,6 +57,7 @@ pub(super) unsafe fn handle_message(state: &mut AppState, hwnd: HWND, msg: u32, 
         state.search_composition.clear();
         state.search_ime_active = false;
     }
+    if state.editor.editing() { return state.session_ime(hwnd, msg, wparam, lparam); }
     if state.input_mode != InputMode::Search { return None; }
     match msg {
         0x0281 => Some(DefWindowProcW(hwnd, msg, wparam, lparam & !(0x80000000u32 as isize))), // WM_IME_SETCONTEXT

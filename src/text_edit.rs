@@ -1,6 +1,9 @@
 //! Editable lines and paragraphs are rebuilt from the native text objects of a visible page.
 use super::*;
 use bake::Page;
+use std::collections::{BTreeSet,HashSet};
+
+mod session;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 type Handle = *mut c_void;
@@ -16,7 +19,15 @@ extern "C" {
     fn FPDFTextObj_GetFontSize(object: Handle, size: *mut f32) -> i32;
     fn FPDFPageObj_GetMatrix(object: Handle, matrix: *mut bake::Matrix) -> i32;
     fn FPDFPageObj_GetFillColor(object: Handle, r: *mut u32, g: *mut u32, b: *mut u32, a: *mut u32) -> i32;
-    fn FPDFPage_InsertObjectAtIndex(page: Handle, object: Handle, index: usize) -> i32;
+    fn FPDFTextObj_GetFont(object: Handle) -> Handle;
+    fn FPDFTextObj_GetTextRenderMode(text: Handle) -> i32;
+    fn FPDFTextObj_SetTextRenderMode(text: Handle, mode: i32) -> i32;
+    fn FPDFPageObj_GetStrokeWidth(object: Handle, width: *mut f32) -> i32;
+    fn FPDFPageObj_SetStrokeWidth(object: Handle, width: f32) -> i32;
+    fn FPDFPageObj_GetStrokeColor(object: Handle, r: *mut u32, g: *mut u32, b: *mut u32, a: *mut u32) -> i32;
+    fn FPDFPageObj_SetStrokeColor(object: Handle, r: u32, g: u32, b: u32, a: u32) -> i32;
+    fn FPDFPageObj_CreateTextObj(doc: Handle, font: Handle, size: f32) -> Handle;
+    fn FPDF_GetSecurityHandlerRevision(doc: Handle) -> i32;
 }
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -156,7 +167,7 @@ fn group(mut runs: Vec<Run>, aspect: f64, paragraphs: bool, rules: &[Bounds]) ->
 
 #[derive(Default)]
 pub(super) struct Editor {
-    inline: Option<InlineEdit>,
+    session: Option<session::Session>,
     pub paragraphs: bool,
     pages: HashMap<i32, Vec<Block>>,
     selected: Option<(i32, usize)>,
@@ -167,7 +178,11 @@ pub(super) struct Editor {
 
 impl Editor {
     pub fn invalidate(&mut self) { self.pages.clear(); self.selected = None; self.cancel_drag(); }
-    pub fn cancel_drag(&mut self) { self.drag = None; self.delta = (0.,0.); }
+    pub fn cancel_drag(&mut self) {
+        self.drag = None;
+        self.delta = (0.,0.);
+        if let Some(s) = self.session.as_mut() { s.stop_drag(); }
+    }
 }
 
 impl AppState {
@@ -180,6 +195,7 @@ impl AppState {
     }
 
     pub(super) unsafe fn draw_blocks(&mut self, dc: Handle) {
+        if self.editor.editing() { self.draw_session(dc); return; }
         if !self.block_active() { return; }
         let visible = self.visible_pages();
         self.editor.pages.retain(|i,_| visible.iter().any(|(p,_)| i==p));
@@ -256,7 +272,7 @@ impl AppState {
         let Some(block) = self.editor.pages.get(&p).and_then(|v|v.get(i)).cloned() else {return};
         let (target_text,target_x,target_y) = match &change {
             Change::Move((dx,dy)) => (block.text(),block.bounds.left+dx,block.bounds.top+dy),
-            Change::Replace(value) => (value.clone(),block.bounds.left,block.bounds.top),
+            Change::Replace(value,(dx,dy)) => (value.clone(),block.bounds.left+dx,block.bounds.top+dy),
         };
         let result=self.change_block(p,&block,change);
         let applied=result.is_ok();
@@ -264,15 +280,18 @@ impl AppState {
             Ok(()) => "텍스트 변경 완료".into(), Err(e) => e,
         });
         self.refresh_view(hwnd,true);
-        if applied && !target_text.is_empty() {
-            self.cache_blocks(p);
-            self.editor.selected=self.editor.pages[&p].iter().enumerate()
-                .filter(|(_,b)| b.text()==target_text)
-                .min_by(|(_,a),(_,b)| {
-                    let distance=|r:Bounds|(r.left-target_x).hypot(r.top-target_y);
-                    distance(a.bounds).total_cmp(&distance(b.bounds))
-                }).map(|(i,_)|(p,i));
-        }
+        if applied && !target_text.is_empty() { self.reselect(p,&target_text,target_x,target_y); }
+    }
+
+    /// Selects the block showing `text` nearest to where it was put.
+    unsafe fn reselect(&mut self,p:i32,text:&str,x:f64,y:f64) {
+        self.cache_blocks(p);
+        self.editor.selected=self.editor.pages[&p].iter().enumerate()
+            .filter(|(_,b)| b.text()==text)
+            .min_by(|(_,a),(_,b)| {
+                let distance=|r:Bounds|(r.left-x).hypot(r.top-y);
+                distance(a.bounds).total_cmp(&distance(b.bounds))
+            }).map(|(i,_)|(p,i));
     }
 
     // Work on a detached PDF so a missing font or a failed page operation leaves the original intact.
@@ -281,27 +300,56 @@ impl AppState {
         let bytes = annotations::serialize_document(self.doc,None)?;
         let copy = annotations::PdfDocument::from_bytes_with(&bytes,self.password.as_deref())?;
         let current = blocks(copy.0,p,self.editor.paragraphs)?;
-        let matches = |other:&Block| {
-            let b=other.bounds;
-            let a=block.bounds;
-            (a.left-b.left).abs().max((a.top-b.top).abs()).max((a.right-b.right).abs()).max((a.bottom-b.bottom).abs()) < 1e-5
-                && other.lines.iter().flat_map(|l|&l.runs).map(|r|(r.index,&r.text))
-                    .eq(block.lines.iter().flat_map(|l|&l.runs).map(|r|(r.index,&r.text)))
-        };
-        if !current.iter().any(matches) { return Err("페이지가 바뀌었습니다. 글을 다시 선택하세요".into()); }
+        if !current.iter().any(|other| same(other,block)) { return Err("페이지가 바뀌었습니다. 글을 다시 선택하세요".into()); }
+        // lopdf cannot write an encrypted document back with its encryption, so those
+        // still let PDFium regenerate the page.
+        let legacy = FPDF_GetSecurityHandlerRevision(copy.0) >= 0;
         let page = Page::load(copy.0,p)?;
-        match change {
-            Change::Move((dx,dy)) => {
-                let (x,y) = page.to_page(0.,0.);
-                let (x2,y2) = page.to_page(dx,dy);
-                for run in block.lines.iter().flat_map(|l| &l.runs) {
-                    FPDFPageObj_Transform(FPDFPage_GetObject(page.0,run.index),1.,0.,0.,1.,x2-x,y2-y);
+        let ordinals = text_ordinals(&page);
+        let ordinal = |index:i32| ordinals.get(&index).copied().ok_or_else(|| "페이지가 바뀌었습니다. 글을 다시 선택하세요".to_string());
+        let mut plan = content::Plan::default();
+        let mut written = String::new();
+        let (value,(dx,dy)) = match change {
+            Change::Move(delta) => (None,delta),
+            Change::Replace(value,delta) => (Some(value),delta),
+        };
+        // Lines that keep their text move with their original objects.
+        if (dx,dy) != (0.,0.) {
+            let (x,y) = page.to_page(0.,0.);
+            let (x2,y2) = page.to_page(dx,dy);
+            let kept:Vec<&str> = value.as_deref().map_or_else(|| block.lines.iter().map(|l| l.text.as_str()).collect(),|v| v.lines().collect());
+            for line in block.lines.iter().enumerate().filter(|&(i,l)| kept.get(i)==Some(&l.text.as_str())).map(|(_,l)| l) {
+                for run in &line.runs {
+                    if legacy {
+                        FPDFPageObj_Transform(FPDFPage_GetObject(page.0,run.index),1.,0.,0.,1.,x2-x,y2-y);
+                    } else {
+                        plan.shift.insert(ordinal(run.index)?,(x2-x,y2-y));
+                    }
                 }
             }
-            Change::Replace(value) => replace(copy.0,&page,block,&value)?,
         }
-        page.finish()?;
+        match value {
+            None => { if legacy { page.finish()?; } }
+            Some(value) => {
+                let ctms = if legacy { Vec::new() } else { content::text_ctms(&bytes,p)? };
+                let (removed,text) = replace(copy.0,&page,p,block,&value,&ctms,&ordinal,legacy,(dx,dy))?;
+                written = text;
+                for index in removed { plan.remove.insert(ordinal(index)?); }
+                // Only new objects are dirty, so PDFium appends a content stream and leaves the original alone.
+                page.finish()?;
+            }
+        }
+        let staged = object_texts(&page);
         drop(page);
+        let (bytes, copy) = if legacy { (bytes,copy) } else {
+            plan.text_count = staged.len();
+            let staged_bytes = annotations::serialize_document(copy.0,None)?;
+            let rewritten = content::apply(&staged_bytes,p,&plan)?;
+            drop(copy);
+            let result = annotations::PdfDocument::from_bytes(&rewritten)?;
+            verify(result.0,p,&staged,ordinals.len(),&written,&plan)?;
+            (rewritten,result)
+        };
         if !self.record_edit() { return Err("편집 이력을 저장할 수 없습니다".into()); }
         FPDF_CloseDocument(self.doc);
         self.doc = copy.0;
@@ -316,7 +364,15 @@ impl AppState {
     }
 }
 
-enum Change { Move((f64,f64)), Replace(String) }
+/// The same text objects at the same place.
+fn same(a:&Block,b:&Block) -> bool {
+    let (x,y) = (a.bounds,b.bounds);
+    (x.left-y.left).abs().max((x.top-y.top).abs()).max((x.right-y.right).abs()).max((x.bottom-y.bottom).abs()) < 1e-5
+        && a.lines.iter().flat_map(|l|&l.runs).map(|r|(r.index,&r.text))
+            .eq(b.lines.iter().flat_map(|l|&l.runs).map(|r|(r.index,&r.text)))
+}
+
+enum Change { Move((f64,f64)), Replace(String,(f64,f64)) }
 
 #[test]
 fn mixed_fonts_form_whole_rows_and_respect_table_rules() {
@@ -344,6 +400,67 @@ fn mixed_fonts_form_whole_rows_and_respect_table_rules() {
     assert_eq!(paragraphs[0].lines.len(),3);
 }
 
+/// Editing one text must not regenerate the rest of the page: PDFium's rewrite would
+/// flatten the scale of the stroked ("bold") text below and thicken its outline.
+#[cfg(test)]
+pub(super) unsafe fn check_original_stream_kept() {
+    let content = b"q 0.1 0 0 0.1 0 0 cm BT /F1 200 Tf 2 Tr 5 w 1 0 0 1 600 7000 Tm (Bold) Tj ET Q
+        BT /F1 14 Tf 1 0 0 1 60 600 Tm (Edit me) Tj ET
+";
+    let objects = [
+        "<</Type/Catalog/Pages 2 0 R>>".to_string(),
+        "<</Type/Pages/Kids[3 0 R]/Count 1>>".into(),
+        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Resources<</Font<</F1 4 0 R>>>>/Contents 5 0 R>>".into(),
+        "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".into(),
+        format!("<</Length {}>>
+stream
+{}endstream", content.len(), String::from_utf8_lossy(content)),
+    ];
+    let mut pdf = b"%PDF-1.4
+".to_vec();
+    let mut offsets = Vec::new();
+    for (i,body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend(format!("{} 0 obj
+{body}
+endobj
+",i+1).as_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend(format!("xref
+0 {}
+0000000000 65535 f 
+",objects.len()+1).as_bytes());
+    for offset in offsets { pdf.extend(format!("{offset:010} 00000 n 
+").as_bytes()); }
+    pdf.extend(format!("trailer
+<</Root 1 0 R/Size {}>>
+startxref
+{xref}
+%%EOF
+",objects.len()+1).as_bytes());
+
+    let mut state = AppState::new();
+    let doc = annotations::PdfDocument::from_bytes(&pdf).unwrap();
+    state.doc = doc.0;
+    std::mem::forget(doc);
+    state.pdf_bytes = pdf;
+    state.page_count = 1;
+    state.mark_saved().unwrap();
+    let block = blocks(state.doc,0,false).unwrap().into_iter().find(|b| b.text()=="Edit me").unwrap();
+    state.change_block(0,&block,Change::Replace("Edited".into(),(0.,0.))).unwrap();
+    let block = blocks(state.doc,0,false).unwrap().into_iter().find(|b| b.text()=="Edited").unwrap();
+    state.change_block(0,&block,Change::Move((0.05,0.05))).unwrap();
+    let saved = annotations::serialize_document(state.doc,None).unwrap();
+    let ctms = content::text_ctms(&saved,0).unwrap();
+    assert_eq!(ctms.len(),2);
+    assert_eq!(ctms[0],[0.1,0.,0.,0.1,0.,0.]);
+    let texts:Vec<_> = blocks(state.doc,0,false).unwrap().iter().map(Block::text).collect();
+    assert!(texts.contains(&"Bold".to_string()) && texts.contains(&"Edited".to_string()));
+    FPDF_CloseDocument(state.doc);
+    state.doc = null_mut();
+}
+
 #[cfg(test)]
 pub(super) unsafe fn check_roundtrip() {
 
@@ -356,7 +473,7 @@ pub(super) unsafe fn check_roundtrip() {
     state.mark_saved().unwrap();
     let original=blocks(state.doc,0,false).unwrap();
     assert_eq!(original.len(),3);
-    state.change_block(0,&original[0],Change::Replace("수정한 제목".into())).unwrap();
+    state.change_block(0,&original[0],Change::Replace("수정한 제목".into(),(0.,0.))).unwrap();
     let changed=blocks(state.doc,0,false).unwrap();
     assert_eq!(changed[0].text(),"수정한 제목");
     state.editor.paragraphs=true;
@@ -367,7 +484,7 @@ pub(super) unsafe fn check_roundtrip() {
     let moved=blocks(state.doc,0,true).unwrap();
     assert!((moved[1].bounds.left-paragraphs[1].bounds.left-0.12).abs()<1e-5);
     assert!((moved[1].bounds.top-paragraphs[1].bounds.top-0.08).abs()<1e-5);
-    state.change_block(0,&moved[1],Change::Replace("새 문단\r\n둘째 줄\r\n추가".into())).unwrap();
+    state.change_block(0,&moved[1],Change::Replace("새 문단\r\n둘째 줄\r\n추가".into(),(0.,0.))).unwrap();
     let bytes=annotations::serialize_document(state.doc,None).unwrap();
     let doc=annotations::PdfDocument::from_bytes(&bytes).unwrap();
     let saved=blocks(doc.0,0,false).unwrap();
@@ -404,154 +521,44 @@ pub(super) unsafe fn check_roundtrip() {
     assert!(blocks(state.doc,0,true).unwrap()[0].bounds.left>b.left);
     mouse(WM_LBUTTONDOWN,x+15,cy+12);
     mouse(WM_LBUTTONUP,x+15,cy+12);
-    let mut key:MSG=zeroed();
-    key.hwnd=state.editor.inline.as_ref().unwrap().hwnd;
-    key.message=WM_KEYDOWN;
-    key.wParam=VK_ESCAPE as usize;
-    SetWindowTextW(key.hwnd,to_wstring("취소할 내용").as_ptr());
-    assert!(state.inline_key(hwnd,&key));
+    // The click opened the text where it is drawn, with the caret where it was clicked.
+    assert!(state.editor.editing());
+    let send=|msg,w:usize|{ wnd_proc(hwnd,msg,w,0); };
+    for c in "취소".encode_utf16() { send(WM_CHAR,c as usize); }
+    let typed=state.editor.session_mut().unwrap().text();
+    assert!(typed.contains("취소") && typed.starts_with("수정"),"{typed}");
+    // The preview draws the typed text on the page before anything is applied.
+    assert!(state.editor.preview_page(0).is_some());
+    assert_eq!(blocks(state.doc,0,true).unwrap()[0].text(),"수정한 제목");
+    send(WM_KEYDOWN,VK_ESCAPE as usize);
+    assert!(!state.editor.editing());
     assert_eq!(blocks(state.doc,0,true).unwrap()[0].text(),"수정한 제목");
     state.editor.paragraphs=false;
     state.editor.invalidate();
+    let before=blocks(state.doc,0,false).unwrap()[0].bounds;
     mouse(WM_LBUTTONDOWN,x+15,cy+12);
     mouse(WM_LBUTTONUP,x+15,cy+12);
-    key.hwnd=state.editor.inline.as_ref().unwrap().hwnd;
-    key.wParam=VK_RETURN as usize;
-    SetWindowTextW(key.hwnd,to_wstring("수정한 글").as_ptr());
-    assert!(state.inline_key(hwnd,&key));
-    assert_eq!(blocks(state.doc,0,false).unwrap()[0].text(),"수정한 글");
+    state.editor.session_mut().unwrap().select_all();
+    for c in "수정한 글X".encode_utf16() { send(WM_CHAR,c as usize); }
+    send(WM_KEYDOWN,VK_BACK as usize);
+    assert_eq!(state.editor.session_mut().unwrap().text(),"수정한 글");
+    // Drag the move handle above the box, then apply text and move together.
+    let (_,handle)=state.session_frame().unwrap();
+    let (hx,hy)=((handle.left+handle.right)/2,(handle.top+handle.bottom)/2);
+    assert_eq!(state.session_zone(hx,hy),Some(session::Zone::Move));
+    mouse(WM_LBUTTONDOWN,hx,hy);
+    mouse(WM_MOUSEMOVE,hx+30,hy+20);
+    mouse(WM_LBUTTONUP,hx+30,hy+20);
+    assert!(state.editor.editing());
+    send(WM_KEYDOWN,VK_RETURN as usize);
+    assert!(!state.editor.editing());
+    let after=blocks(state.doc,0,false).unwrap();
+    assert_eq!(after[0].text(),"수정한 글");
+    assert!(after[0].bounds.left>before.left && after[0].bounds.top>before.top);
     mouse(WM_LBUTTONDOWN,mid+25,y);
     mouse(WM_LBUTTONUP,mid+25,y);
     assert!(state.read_only && !state.block_active());
     wm::DestroyWindow(hwnd);
-}
-
-struct InlineEdit {
-    hwnd: HWND,
-    font: Handle,
-    page: i32,
-    block: Block,
-}
-
-impl Drop for InlineEdit {
-    fn drop(&mut self) {
-        unsafe {
-            wm::DestroyWindow(self.hwnd);
-            DeleteObject(self.font);
-        }
-    }
-}
-
-impl AppState {
-    pub(super) unsafe fn begin_inline(&mut self, owner: HWND, click: Option<(i32,i32)>) -> bool {
-        use windows_sys::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETSEL, EM_CHARFROMPOS};
-        use windows_sys::Win32::Graphics::Gdi::CreateFontW;
-        if !self.block_active() || self.editor.inline.is_some() { return false; }
-        let Some((page,i)) = self.editor.selected else { return false };
-        let Some(block) = self.editor.pages.get(&page).and_then(|v|v.get(i)) else { return false };
-        let Some((_,area)) = self.visible_pages().into_iter().find(|(p,_)| *p==page) else { return false };
-        let b = block.bounds;
-        let p = self.view_pixel(area,b.left,b.top);
-        let q = self.view_pixel(area,b.right,b.bottom);
-        let mut client: RECT = zeroed();
-        GetClientRect(owner,&mut client);
-        let left = (self.last_draw_x+p.x.min(q.x)-2).max(self.sidebar_offset());
-        let top = (self.last_draw_y+p.y.min(q.y)-2).max(self.top_bar_offset());
-        let right = (self.last_draw_x+p.x.max(q.x)+3).min(client.right);
-        let bottom = (self.last_draw_y+p.y.max(q.y)+3).min(client.bottom-self.bottom_bar_offset());
-        if right <= left || bottom <= top { return false; }
-        let scale = if self.rotation%2==0 {area.bottom-area.top} else {area.right-area.left};
-        let mut heights:Vec<_> = block.lines.iter().map(|l|(l.bounds.height()*scale as f64).round() as i32).collect();
-        heights.sort_unstable();
-        let font_height = heights[heights.len()/2].clamp(8,240);
-        let font = CreateFontW(-font_height,0,0,0,400,0,0,0,1,0,0,4,0,to_wstring("맑은 고딕").as_ptr());
-        let mut style = wm::WS_CHILD | wm::WS_BORDER | wm::ES_AUTOHSCROLL as u32;
-        if self.editor.paragraphs {
-            style |= (wm::ES_MULTILINE | wm::ES_AUTOVSCROLL | wm::ES_WANTRETURN) as u32;
-        }
-        let width = (right-left).max(28).min(client.right-left);
-        let height = (bottom-top).max(font_height*3/2+4).min(client.bottom-self.bottom_bar_offset()-top);
-        let edit = CreateWindowExW(0,to_wstring("EDIT").as_ptr(),null(),style,left,top,width,height,
-            owner,null_mut(),GetModuleHandleW(null()),null());
-        if edit.is_null() { DeleteObject(font); return false; }
-        wm::SendMessageW(edit,wm::WM_SETFONT,font as WPARAM,0);
-        wm::SendMessageW(edit,EM_SETLIMITTEXT,0,0);
-        let original = block.text();
-        if SetWindowTextW(edit,to_wstring(&original).as_ptr()) == 0 {
-            wm::DestroyWindow(edit);
-            DeleteObject(font);
-            return false;
-        }
-        self.editor.inline = Some(InlineEdit { hwnd:edit,font,page,block:block.clone() });
-        ShowWindow(edit,SW_SHOW);
-        windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(edit);
-        if let Some((x,y))=click {
-            let point = (((y-top) as u32)<<16) | (x-left) as u16 as u32;
-            let caret = wm::SendMessageW(edit,EM_CHARFROMPOS,0,point as LPARAM) & 0xffff;
-            wm::SendMessageW(edit,EM_SETSEL,caret as usize,caret);
-        } else {
-            wm::SendMessageW(edit,EM_SETSEL,0,-1);
-        }
-        self.status_msg=Some(if self.editor.paragraphs {
-            "단락 편집 · Enter 줄바꿈 · Ctrl+Enter 적용 · Esc 취소"
-        } else { "선 편집 · Enter 적용 · Esc 취소" }.into());
-        InvalidateRect(owner,null(),0);
-        true
-    }
-
-    pub(super) unsafe fn finish_inline(&mut self, owner: HWND, apply: bool) -> bool {
-        use windows_sys::Win32::UI::Input::Ime::{ImmGetContext,ImmReleaseContext,ImmNotifyIME,NI_COMPOSITIONSTR,CPS_COMPLETE};
-        let Some(edit) = self.editor.inline.take() else { return true };
-        let mut changed = false;
-        if apply {
-            let ime = ImmGetContext(edit.hwnd);
-            if !ime.is_null() {
-                ImmNotifyIME(ime,NI_COMPOSITIONSTR,CPS_COMPLETE,0);
-                ImmReleaseContext(edit.hwnd,ime);
-            }
-            let mut buf = vec![0;wm::GetWindowTextLengthW(edit.hwnd) as usize+1];
-            let n = wm::GetWindowTextW(edit.hwnd,buf.as_mut_ptr(),buf.len() as i32);
-            let value = String::from_utf16_lossy(&buf[..n as usize]);
-            if value != edit.block.text() {
-                let result = if !self.editor.paragraphs && value.contains(['\r','\n']) {
-                    Err("선 모드에는 한 줄만 입력할 수 있습니다".into())
-                } else {
-                    self.change_block(edit.page,&edit.block,Change::Replace(value))
-                };
-                if let Err(message) = result {
-                    self.status_msg=Some(message);
-                    windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(edit.hwnd);
-                    self.editor.inline=Some(edit);
-                    update_window_title(owner,self);
-                    InvalidateRect(owner,null(),0);
-                    return false;
-                }
-                changed = true;
-            }
-        }
-        drop(edit);
-        windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(owner);
-        self.status_msg=Some(if changed {"텍스트 변경 완료"} else {"편집 모드"}.into());
-        self.refresh_view(owner,changed);
-        true
-    }
-
-    pub(super) unsafe fn inline_key(&mut self, owner:HWND, msg:&MSG) -> bool {
-        use windows_sys::Win32::UI::Controls::EM_SETSEL;
-        let Some(edit)=self.editor.inline.as_ref() else {return false};
-        if msg.hwnd!=edit.hwnd || msg.message!=WM_KEYDOWN {return false;}
-        let ctrl = GetKeyState(VK_CONTROL as i32)<0;
-        match msg.wParam as u16 {
-            VK_ESCAPE => { self.finish_inline(owner,false); }
-            VK_RETURN if ctrl || !self.editor.paragraphs => { self.finish_inline(owner,true); }
-            0x41 if ctrl => { wm::SendMessageW(edit.hwnd,EM_SETSEL,0,-1); }
-            0x53 if ctrl => {
-                if self.finish_inline(owner,true) { handle_menu_command(owner,IDM_FILE_SAVE,self); }
-            }
-            _ => return false,
-        }
-        true
-    }
 }
 
 pub(super) unsafe fn unit_menu(hwnd: HWND, state: &mut AppState) {
@@ -604,48 +611,415 @@ pub(super) unsafe fn draw_switch(dc:Handle, rect:&RECT, dpi:u32, state:&AppState
     }
 }
 
-unsafe fn replace(doc:Handle,page:&Page,block:&Block,value:&str) -> Result<(),String> {
-    let lines:Vec<String> = value.lines().map(str::to_owned).collect();
-    let mut fallback = None;
-    // Capture handles before insertions or removals shift page object indices.
-    let originals:Vec<Vec<_>> = block.lines.iter().map(|l| l.runs.iter()
-        .map(|r|FPDFPage_GetObject(page.0,r.index)).collect()).collect();
+/// Page object index to text object ordinal, for every text object of the page.
+unsafe fn text_ordinals(page:&Page) -> HashMap<i32,usize> {
+    (0..FPDFPage_CountObjects(page.0)).filter(|&i| FPDFPageObj_GetType(FPDFPage_GetObject(page.0,i))==1)
+        .enumerate().map(|(n,i)| (i,n)).collect()
+}
+
+/// Text and bounds of every text object, in page order.
+unsafe fn object_texts(page:&Page) -> Vec<(String,[f32;4])> {
+    let tp = FPDFText_LoadPage(page.0);
+    let mut out = Vec::new();
+    for i in 0..FPDFPage_CountObjects(page.0) {
+        let obj = FPDFPage_GetObject(page.0,i);
+        if FPDFPageObj_GetType(obj)!=1 { continue; }
+        let mut text = String::new();
+        if !tp.is_null() {
+            let bytes = FPDFTextObj_GetText(obj,tp,null_mut(),0);
+            let mut buf = vec![0u16;(bytes/2) as usize];
+            if buf.len()>1 && FPDFTextObj_GetText(obj,tp,buf.as_mut_ptr(),bytes)==bytes {
+                text = String::from_utf16_lossy(&buf[..buf.len()-1]);
+            }
+        }
+        let mut r = [0f32;4];
+        FPDFPageObj_GetBounds(obj,&mut r[0],&mut r[1],&mut r[2],&mut r[3]);
+        out.push((text,r));
+    }
+    if !tp.is_null() { FPDFText_ClosePage(tp); }
+    out
+}
+
+/// Confirms the rewritten page holds exactly the planned text, so a misread content
+/// stream is reported instead of saved.
+unsafe fn verify(doc:Handle,p:i32,staged:&[(String,[f32;4])],originals:usize,added:&str,plan:&content::Plan) -> Result<(),String> {
+    let page = Page::load(doc,p)?;
+    let actual = object_texts(&page);
+    // PDFium cannot extract the text of objects it has not written yet, so new objects are
+    // checked by position (a lost glyph collapses its bounds) and by their text together.
+    let expected:Vec<_> = staged.iter().enumerate().filter(|(n,_)| !plan.remove.contains(n)).map(|(n,(text,r))| {
+        let (dx,dy) = plan.shift.get(&n).map_or((0.,0.),|&(x,y)|(x as f32,y as f32));
+        (n<originals,text,[r[0]+dx,r[1]+dy,r[2]+dx,r[3]+dy])
+    }).collect();
+    let squeeze = |s:&str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let new_text:String = actual.iter().zip(&expected).filter(|(_,e)| !e.0).map(|((t,_),_)| t.as_str()).collect();
+    let same = actual.len()==expected.len() && squeeze(&new_text)==squeeze(added)
+        && actual.iter().zip(&expected).all(|((t,a),(original,u,b))|
+            (!original || t==*u) && a.iter().zip(b).all(|(x,y)| (x-y).abs()<0.5));
+    if same { Ok(()) } else { Err("원본을 손상하지 않고 수정할 수 없어 취소했습니다".into()) }
+}
+
+/// Characters each font of the document has drawn somewhere. An embedded subset holds
+/// those glyphs, so new text made only of them can keep the original font.
+/// The returned pages keep the fonts alive, since a font's address is its key.
+unsafe fn font_chars(doc:Handle,page:&Page,p:i32) -> (HashMap<usize,std::collections::HashSet<char>>,Vec<Page>) {
+    let mut chars:HashMap<usize,std::collections::HashSet<char>> = HashMap::new();
+    let mut pages = Vec::new();
+    // Nearby pages bound the time for long documents.
+    for i in (p-60).max(0)..(p+60).min(FPDF_GetPageCount(doc)) {
+        let handle = if i==p { page.0 } else {
+            match Page::load(doc,i) { Ok(other) => { pages.push(other); pages.last().unwrap().0 } Err(_) => continue }
+        };
+        let tp = FPDFText_LoadPage(handle);
+        if tp.is_null() { continue; }
+        for k in 0..FPDFPage_CountObjects(handle) {
+            let obj = FPDFPage_GetObject(handle,k);
+            if FPDFPageObj_GetType(obj)!=1 { continue; }
+            let bytes = FPDFTextObj_GetText(obj,tp,null_mut(),0);
+            let mut buf = vec![0u16;(bytes/2) as usize];
+            if buf.len()<2 || FPDFTextObj_GetText(obj,tp,buf.as_mut_ptr(),bytes)!=bytes { continue; }
+            chars.entry(FPDFTextObj_GetFont(obj) as usize).or_default()
+                .extend(char::decode_utf16(buf[..buf.len()-1].iter().copied()).flatten());
+        }
+        FPDFText_ClosePage(tp);
+    }
+    (chars,pages)
+}
+
+/// Fonts that may draw new text: the document's own, with the characters each has
+/// drawn, and fonts added for characters none of them has.
+struct Fonts {
+    known: HashMap<usize,HashSet<char>>,
+    added: Vec<(text::PdfFont,HashSet<char>)>,
+    /// Installed faces a preview loaded whole, with their index in `added`.
+    full: Vec<(String,i32,usize)>,
+    preview: bool,
+    _pages: Vec<Page>,
+}
+
+impl Fonts {
+    unsafe fn new(doc:Handle,page:&Page,p:i32,preview:bool) -> Self {
+        let (known,_pages) = font_chars(doc,page,p);
+        Self { known, added:Vec::new(), full:Vec::new(), preview, _pages }
+    }
+
+    fn has(&self,font:Handle,c:char) -> bool {
+        self.known.get(&(font as usize)).is_some_and(|set| set.contains(&c))
+            || self.added.iter().any(|(f,set)| f.0==font && set.contains(&c))
+    }
+
+    /// Adds fonts for `missing`: the installed copy of `base` first, then a general fallback.
+    /// A preview loads the installed face whole once instead of a subset per keystroke.
+    unsafe fn add(&mut self,doc:Handle,base:Handle,mut missing:BTreeSet<char>) -> Result<(),String> {
+        missing.retain(|c| !self.added.iter().any(|(_,set)| set.contains(c)));
+        if missing.is_empty() { return Ok(()); }
+        if let Some((face,weight)) = text::installed_face(base) {
+            let wanted:Vec<char> = missing.iter().copied().collect();
+            if self.preview {
+                let covered = text::coverage(&face,weight,&wanted);
+                let slot = if covered.is_empty() { None }
+                    else if let Some(&(..,i)) = self.full.iter().find(|(f,w,_)| *f==face && *w==weight) { Some(i) }
+                    else {
+                        text::load_full(doc,&face,weight).map(|font| {
+                            self.added.push((font,HashSet::from([' '])));
+                            self.full.push((face.clone(),weight,self.added.len()-1));
+                            self.added.len()-1
+                        })
+                    };
+                if let Some(i) = slot {
+                    self.added[i].1.extend(covered.iter().copied());
+                    missing.retain(|c| !covered.contains(c));
+                }
+            } else if let Some((font,covered)) = text::load_face(doc,&face,weight,&wanted) {
+                missing.retain(|c| !covered.contains(c));
+                self.added.push((font,covered.into_iter().collect()));
+            }
+        }
+        if !missing.is_empty() {
+            let rest:String = missing.iter().collect();
+            let font = text::embed_font(doc,&[rest.clone()],true)?;
+            self.added.push((font,rest.chars().chain([' ']).collect()));
+        }
+        Ok(())
+    }
+}
+
+/// Where the characters of one line of an edited block are, in displayed page units.
+#[derive(Clone, Default, Debug)]
+struct Caret { top:f64, bottom:f64, start:f64, xs:Vec<(f64,f64)> }
+
+impl Caret {
+    /// Position of the boundary before character `k`.
+    fn x(&self,k:usize) -> f64 {
+        match self.xs.len() {
+            0 => self.start,
+            n if k>=n => self.xs[n-1].1,
+            _ => self.xs[k].0,
+        }
+    }
+    fn right(&self) -> f64 { self.x(self.xs.len()) }
+    /// Boundary nearest to `x`.
+    fn hit(&self,x:f64) -> usize {
+        (0..=self.xs.len()).min_by(|&a,&b| (self.x(a)-x).abs().total_cmp(&(self.x(b)-x).abs())).unwrap_or(0)
+    }
+}
+
+/// Text objects of each line of `block` on `page`.
+unsafe fn line_objects(page:&Page,block:&Block) -> Vec<Vec<Handle>> {
+    block.lines.iter().map(|l| l.runs.iter().map(|r| FPDFPage_GetObject(page.0,r.index)).collect()).collect()
+}
+
+/// Draws the lines of `lines` that differ from `block`, `offset` (displayed units) away from
+/// where the line they replace was. Each character keeps the font of its line when that
+/// font's embedded subset has the glyph; otherwise the installed copy of that font, and
+/// only then a general fallback, draws it. `placed` is how far the objects of each line
+/// were already moved. New objects are pushed to `inserted` as they
+/// are added to the page. Returns the text drawn and where the characters of each changed
+/// line are (None for lines left as they were).
+#[allow(clippy::too_many_arguments)]
+unsafe fn typeset(doc:Handle,page:&Page,block:&Block,objects:&[Vec<Handle>],strokes:&[f32],lines:&[String],
+    fonts:&mut Fonts,offset:(f64,f64),placed:&[(f64,f64)],inserted:&mut Vec<Handle>) -> Result<(String,Vec<Option<Caret>>),String> {
+    let mut written = String::new();
+    let mut carets = Vec::new();
     let last = block.lines.len()-1;
     let last_line = &block.lines[last];
     let advance = if last > 0 { last_line.bounds.top-block.lines[last-1].bounds.top }
         else { last_line.bounds.height()*1.35 };
-    // Reverse order also permits extra lines to reuse the final line's style.
-    for i in (0..block.lines.len().max(lines.len())).rev() {
-        let source = i.min(last);
-        let line = &block.lines[source];
-        if lines.get(i) == Some(&line.text) && i <= last { continue; }
-        if let Some(text) = lines.get(i).filter(|s| !s.is_empty()) {
-            let original = originals[source][0];
-            let mut matrix:bake::Matrix = zeroed();
-            let mut size = 0.;
-            if FPDFPageObj_GetMatrix(original,&mut matrix)==0 || FPDFTextObj_GetFontSize(original,&mut size)==0 {
-                return Err("원문 글꼴 정보를 읽을 수 없습니다".into());
-            }
-            let obj = text::replacement(doc,text,size,original,&line.runs[0].text,&mut fallback,&lines)?;
-            let (mut r,mut g,mut b,mut a)=(0,0,0,255);
-            FPDFPageObj_GetFillColor(original,&mut r,&mut g,&mut b,&mut a);
-            FPDFPageObj_SetFillColor(obj,r,g,b,a);
-            let (ox,oy)=page.to_page(0.,0.);
-            let (dx,dy)=page.to_page(0.,advance*(i-source) as f64);
-            FPDFPageObj_Transform(obj,matrix.a.into(),matrix.b.into(),matrix.c.into(),matrix.d.into(),
-                f64::from(matrix.e)+dx-ox,f64::from(matrix.f)+dy-oy);
-            let position = (0..FPDFPage_CountObjects(page.0)).find(|&n| FPDFPage_GetObject(page.0,n)==original);
-            if !position.is_some_and(|n| FPDFPage_InsertObjectAtIndex(page.0,obj,n as usize + usize::from(i>last))!=0) {
-                FPDFPageObj_Destroy(obj);
-                return Err("수정한 텍스트를 배치할 수 없습니다".into());
-            }
+    // Original fonts that may draw new text: the line's own first, then the rest of the block.
+    let candidates = |source:usize| {
+        let mut list:Vec<Handle> = Vec::new();
+        for &obj in objects[source].iter().chain(objects.iter().flatten()) {
+            let font = FPDFTextObj_GetFont(obj);
+            if text::reusable(font) && !list.contains(&font) { list.push(font); }
         }
-        if i <= last {
-            for &obj in &originals[i] {
-                if FPDFPage_RemoveObject(page.0,obj)==0 { return Err("원문을 교체할 수 없습니다".into()); }
-                FPDFPageObj_Destroy(obj);
-            }
-        }
+        list
+    };
+    let changed = |i:usize| !(i <= last && lines.get(i) == Some(&block.lines[i].text));
+    let mut missing = BTreeSet::new();
+    for (i,text) in lines.iter().enumerate().filter(|&(i,_)| changed(i)) {
+        let own = candidates(i.min(last));
+        missing.extend(text.chars().filter(|&c| c!=' ' && !own.iter().any(|&f| fonts.has(f,c))));
     }
-    Ok(())
+    if !missing.is_empty() { fonts.add(doc,FPDFTextObj_GetFont(objects[0][0]),missing)?; }
+    let fonts = &*fonts;
+    let added:Vec<Handle> = fonts.added.iter().map(|(f,_)| f.0).collect();
+    let (ox,oy) = page.to_page(0.,0.);
+
+    for (i,text) in lines.iter().enumerate() {
+        if !changed(i) { carets.push(None); continue; }
+        let source = i.min(last);
+        let base = objects[source][0];
+        let mut matrix:bake::Matrix = zeroed();
+        let mut size = 0.;
+        if FPDFPageObj_GetMatrix(base,&mut matrix)==0 || FPDFTextObj_GetFontSize(base,&mut size)==0 {
+            return Err("원문 글꼴 정보를 읽을 수 없습니다".into());
+        }
+        let shift = advance*(i-source) as f64;
+        let moved = placed.get(source).copied().unwrap_or((0.,0.));
+        let (tx,ty) = { let (x,y) = page.to_page(offset.0-moved.0,offset.1-moved.1+shift); (x-ox,y-oy) };
+        let place = |x:f32| page.to_displayed(f64::from(matrix.e+x*matrix.a)+tx,f64::from(matrix.f+x*matrix.b)+ty).0;
+        let lb = block.lines[source].bounds;
+        let mut caret = Caret { top:lb.top+shift+offset.1, bottom:lb.bottom+shift+offset.1, start:place(0.), xs:Vec::new() };
+        if text.is_empty() { carets.push(Some(caret)); continue; }
+        let (mut r,mut g,mut b,mut a)=(0,0,0,255);
+        FPDFPageObj_GetFillColor(base,&mut r,&mut g,&mut b,&mut a);
+        // Clipping modes would clip the rest of the page; keep only how the glyphs are painted.
+        let mode = FPDFTextObj_GetTextRenderMode(base).clamp(0,7) % 4;
+        let mut stroke = 0.;
+        let (mut sr,mut sg,mut sb,mut sa)=(0,0,0,255);
+        if matches!(mode,1|2) {
+            FPDFPageObj_GetStrokeWidth(base,&mut stroke);
+            FPDFPageObj_GetStrokeColor(base,&mut sr,&mut sg,&mut sb,&mut sa);
+            // The width is in the user space where the text was drawn; new text has no extra scale.
+            stroke *= strokes.get(source).copied().unwrap_or(1.);
+        }
+        let list:Vec<Handle> = candidates(source).into_iter().chain(added.iter().copied()).collect();
+        let has = |font:Handle,c:char| fonts.has(font,c);
+        let space = list.iter().find(|&&f| has(f,' ')).and_then(|&f| text::advance(f,' ',size)).unwrap_or(size*0.3);
+        // Runs of characters sharing a font, each placed after the advance of the previous ones,
+        // with where each character starts and ends. With extra tracking every character is
+        // placed on its own.
+        type Layout = (Vec<(Handle,String,f32)>,f32,Vec<(f32,f32)>);
+        let layout = |text:&str,tracking:f32| -> Result<Layout,String> {
+            let mut segments:Vec<(Handle,String,f32)> = Vec::new();
+            let mut positions = Vec::new();
+            let (mut x,mut end) = (0f32,0f32);
+            for c in text.chars() {
+                let current = segments.last().filter(|_| end==x && tracking==0.).map(|(f,..)|*f);
+                let font = if c==' ' { current.filter(|&f| has(f,' ')).or_else(|| (tracking!=0.).then(||
+                    list.iter().copied().find(|&f| has(f,' '))).flatten()) }
+                    else { list.iter().copied().find(|&f| has(f,c)) };
+                let Some(font) = font else {
+                    if c==' ' { positions.push((x,x+space)); x += space+tracking; continue; }
+                    return Err(format!("'{c}' 글자를 표시할 글꼴이 없습니다"));
+                };
+                let width = text::advance(font,c,size).unwrap_or(size*0.5);
+                match segments.last_mut() {
+                    Some((f,s,_)) if *f==font && end==x && tracking==0. => s.push(c),
+                    _ => segments.push((font,c.to_string(),x)),
+                }
+                positions.push((x,x+width));
+                end = x+width;
+                x = end+tracking;
+            }
+            Ok((segments,end,positions))
+        };
+        // Keep the letter spacing of the original line (e.g. HWP's 자간), measured as the
+        // difference between its drawn width and the natural width of its glyphs.
+        let tracking = (|| {
+            let original = &block.lines[source];
+            let natural_text = original.text.trim_end();
+            let count = natural_text.chars().count();
+            if count < 4 { return 0.; }
+            let Ok((_,natural,_)) = layout(natural_text,0.) else { return 0. };
+            let mid = (original.bounds.top+original.bounds.bottom)/2.;
+            let (l,r) = (page.to_page(original.bounds.left,mid),page.to_page(original.bounds.right,mid));
+            let scale = f64::from(matrix.a).hypot(matrix.b.into());
+            if scale <= 0. { return 0.; }
+            let drawn = ((r.0-l.0).hypot(r.1-l.1)/scale) as f32;
+            let tracking = (drawn-natural)/(count-1) as f32;
+            if tracking.abs() < size*0.02 { 0. } else { tracking.clamp(-size*0.4,size*0.4) }
+        })();
+        let (segments,_,positions) = layout(text,tracking)?;
+        caret.xs = positions.iter().map(|&(s,e)| (place(s),place(e))).collect();
+        for (font,segment,start) in segments {
+            let obj = FPDFPageObj_CreateTextObj(doc,font,size);
+            if obj.is_null() { return Err("텍스트 객체 생성 실패".into()); }
+            if FPDFText_SetText(obj,to_wstring(&segment).as_ptr())==0 {
+                FPDFPageObj_Destroy(obj);
+                return Err("새 텍스트를 글꼴로 표시할 수 없습니다".into());
+            }
+            FPDFPageObj_SetFillColor(obj,r,g,b,a);
+            if mode!=0 { FPDFTextObj_SetTextRenderMode(obj,mode); }
+            if matches!(mode,1|2) {
+                FPDFPageObj_SetStrokeWidth(obj,stroke);
+                FPDFPageObj_SetStrokeColor(obj,sr,sg,sb,sa);
+            }
+            let (ex,ey) = (start*matrix.a,start*matrix.b);
+            FPDFPageObj_Transform(obj,matrix.a.into(),matrix.b.into(),matrix.c.into(),matrix.d.into(),
+                f64::from(matrix.e+ex)+tx,f64::from(matrix.f+ey)+ty);
+            FPDFPage_InsertObject(page.0,obj);
+            inserted.push(obj);
+            written.push_str(&segment);
+        }
+        carets.push(Some(caret));
+    }
+    Ok((written,carets))
 }
+
+/// Width scale of the user space each line of `block` was drawn in, for stroke widths.
+unsafe fn stroke_scales(block:&Block,ctms:&[content::Matrix],ordinal:&dyn Fn(i32)->Result<usize,String>) -> Vec<f32> {
+    block.lines.iter().map(|l| ordinal(l.runs[0].index).ok().and_then(|n| ctms.get(n))
+        .map_or(1.,|m| (m[0]*m[3]-m[1]*m[2]).abs().sqrt() as f32)).collect()
+}
+
+/// Adds the new text of `block` to the page, `offset` away, and returns the page object
+/// indices of the original text it replaces.
+#[allow(clippy::too_many_arguments)]
+unsafe fn replace(doc:Handle,page:&Page,p:i32,block:&Block,value:&str,ctms:&[content::Matrix],
+    ordinal:&dyn Fn(i32)->Result<usize,String>,legacy:bool,offset:(f64,f64)) -> Result<(Vec<i32>,String),String> {
+    let lines:Vec<String> = value.lines().map(str::to_owned).collect();
+    let objects = line_objects(page,block);
+    let strokes = stroke_scales(block,ctms,ordinal);
+    let mut fonts = Fonts::new(doc,page,p,false);
+    // Without content rewriting, kept lines were already moved on the page.
+    let placed:Vec<(f64,f64)> = block.lines.iter().enumerate()
+        .map(|(i,l)| if legacy && lines.get(i)==Some(&l.text) {offset} else {(0.,0.)}).collect();
+    let (written,_) = typeset(doc,page,block,&objects,&strokes,&lines,&mut fonts,offset,&placed,&mut Vec::new())?;
+    let removed:Vec<i32> = block.lines.iter().enumerate().filter(|&(i,l)| lines.get(i)!=Some(&l.text))
+        .flat_map(|(_,l)| l.runs.iter().map(|r|r.index)).collect();
+    if legacy {
+        let objects:Vec<Handle> = removed.iter().map(|&i| FPDFPage_GetObject(page.0,i)).collect();
+        for obj in objects {
+            if FPDFPage_RemoveObject(page.0,obj)==0 { return Err("원문을 교체할 수 없습니다".into()); }
+            FPDFPageObj_Destroy(obj);
+        }
+        return Ok((Vec::new(),written));
+    }
+    Ok((removed,written))
+}
+
+#[cfg(test)]
+fn write_bmp(path:&std::path::Path,w:i32,h:i32,pixels:&[u8]) {
+    let mut out = Vec::new();
+    let size = 54+pixels.len() as u32;
+    out.extend(b"BM"); out.extend(size.to_le_bytes()); out.extend([0u8;4]); out.extend(54u32.to_le_bytes());
+    out.extend(40u32.to_le_bytes()); out.extend(w.to_le_bytes()); out.extend((-h).to_le_bytes());
+    out.extend(1u16.to_le_bytes()); out.extend(32u16.to_le_bytes()); out.extend([0u8;24]);
+    out.extend(pixels);
+    std::fs::write(path,out).unwrap();
+}
+
+/// Edits a block of a real HWP document in place and saves the views as images.
+#[test]
+#[ignore]
+fn probe_inline_session() {
+    unsafe {
+        FPDF_InitLibrary();
+        let path = std::env::var("PROBE_PDF").unwrap();
+        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/probe");
+        std::fs::create_dir_all(&out).unwrap();
+        let mut state = AppState::new();
+        state.load_file(&path).unwrap();
+        state.spread_mode = false;
+        let hwnd=CreateWindowExW(0,to_wstring("STATIC").as_ptr(),null(),WS_OVERLAPPEDWINDOW,
+            0,0,1400,1000,null_mut(),null_mut(),GetModuleHandleW(null()),null());
+        SetWindowLongPtrW(hwnd,GWLP_USERDATA,&mut state as *mut _ as isize);
+        state.read_only=false;
+        state.active_tool=ActiveTool::EditText;
+        state.editor.paragraphs=std::env::var("PROBE_LINES").is_err();
+        state.refresh_view(hwnd,true);
+        state.last_draw_y=state.top_bar_offset();
+        state.last_draw_x=state.sidebar_offset();
+        state.cache_blocks(0);
+        let wanted = std::env::var("PROBE_TEXT").unwrap_or("래쉬가드".into());
+        let list = state.editor.pages[&0].clone();
+        let i = list.iter().position(|b| b.text().contains(&wanted)).unwrap();
+        let b = list[i].bounds;
+        println!("block {i}: {:?}", list[i].text());
+        let point=state.view_pixel(state.p1_rect_in_bmp,b.left+(b.right-b.left)*0.3,(b.top+b.bottom)/2.);
+        let (x,y)=(point.x+state.last_draw_x,point.y+state.last_draw_y);
+        let mouse=|msg,x:i32,y:i32|{ wnd_proc(hwnd,msg,0,(((y as u32)<<16)|(x as u16 as u32)) as LPARAM); };
+        write_bmp(&out.join("0-before.bmp"),state.bmp_width,state.bmp_height,&state.pixels);
+        mouse(WM_LBUTTONDOWN,x,y);
+        mouse(WM_LBUTTONUP,x,y);
+        assert!(state.editor.editing(),"{:?}",state.status_msg);
+        for c in std::env::var("PROBE_TYPE").unwrap_or("새글자".into()).encode_utf16() { wnd_proc(hwnd,WM_CHAR,c as usize,0); }
+        println!("typed: {:?} status {:?}", state.editor.session_mut().unwrap().text(), state.status_msg);
+        write_bmp(&out.join("1-editing.bmp"),state.bmp_width,state.bmp_height,&state.pixels);
+        // The overlay (caret, box, handle) drawn over the preview.
+        let dc = GetDC(hwnd);
+        let mem = windows_sys::Win32::Graphics::Gdi::CreateCompatibleDC(dc);
+        let bmp = CreateCompatibleBitmap(dc,state.bmp_width,state.bmp_height);
+        SelectObject(mem,bmp);
+        let mut info:BITMAPINFO=zeroed();
+        info.bmiHeader.biSize=size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth=state.bmp_width; info.bmiHeader.biHeight=-state.bmp_height;
+        info.bmiHeader.biPlanes=1; info.bmiHeader.biBitCount=32;
+        StretchDIBits(mem,0,0,state.bmp_width,state.bmp_height,0,0,state.bmp_width,state.bmp_height,
+            state.pixels.as_ptr() as _,&info,DIB_RGB_COLORS,SRCCOPY);
+        let (ox,oy)=(state.last_draw_x,state.last_draw_y);
+        state.last_draw_x=0; state.last_draw_y=0;
+        state.window_focused=true;
+        state.draw_blocks(mem);
+        state.last_draw_x=ox; state.last_draw_y=oy;
+        let mut pixels=vec![0u8;(state.bmp_width*state.bmp_height*4) as usize];
+        GetDIBits(mem,bmp,0,state.bmp_height as u32,pixels.as_mut_ptr() as _,&mut info,DIB_RGB_COLORS);
+        write_bmp(&out.join("2-overlay.bmp"),state.bmp_width,state.bmp_height,&pixels);
+        ReleaseDC(hwnd,dc);
+        let (_,handle)=state.session_frame().unwrap();
+        let (hx,hy)=((handle.left+handle.right)/2,(handle.top+handle.bottom)/2);
+        mouse(WM_LBUTTONDOWN,hx,hy);
+        mouse(WM_MOUSEMOVE,hx+40,hy+30);
+        mouse(WM_LBUTTONUP,hx+40,hy+30);
+        write_bmp(&out.join("3-moved.bmp"),state.bmp_width,state.bmp_height,&state.pixels);
+        let ok = state.finish_inline(hwnd,true);
+        println!("applied {ok} status {:?}", state.status_msg);
+        write_bmp(&out.join("4-applied.bmp"),state.bmp_width,state.bmp_height,&state.pixels);
+        let bytes = annotations::serialize_document(state.doc,None).unwrap();
+        std::fs::write(out.join("applied.pdf"),bytes).unwrap();
+        state.editor.session = None;
+        wm::DestroyWindow(hwnd);
+    }
+}
+

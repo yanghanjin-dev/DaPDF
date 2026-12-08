@@ -24,6 +24,7 @@ mod conversion;
 mod ime;
 mod password;
 mod text;
+mod content;
 mod text_edit;
 mod watermark_dialog;
 mod watermark;
@@ -2246,14 +2247,17 @@ impl AppState {
             self.bmp_height = total_h;
             self.align_vertical_pan_if_needed(viewport_h);
 
-            self.render_single_page_into_buffer(page1, 0, y_off1, target_w1, target_h1);
+            // A page being edited in place is drawn from the edit's preview.
+            let shown1 = self.editor.preview_page(self.current_page).unwrap_or(page1);
+            self.render_single_page_into_buffer(shown1, 0, y_off1, target_w1, target_h1);
             let matches_p1 = self.search_matches.clone();
             self.draw_highlights_for_page(page1, 0, y_off1, target_w1, target_h1, &matches_p1, Some(self.active_match));
 
             if !page2.is_null() {
                 let x_off2 = target_w1 + gap;
                 let y_off2 = (total_h - target_h2) / 2;
-                self.render_single_page_into_buffer(page2, x_off2, y_off2, target_w2, target_h2);
+                let shown2 = self.editor.preview_page(self.current_page + 1).unwrap_or(page2);
+                self.render_single_page_into_buffer(shown2, x_off2, y_off2, target_w2, target_h2);
                 if !self.search_query.is_empty() {
                     let matches_p2 = self.collect_matches_on_page(self.current_page + 1);
                     self.draw_highlights_for_page(page2, x_off2, y_off2, target_w2, target_h2, &matches_p2, None);
@@ -4260,8 +4264,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     let msg = if double_click { WM_LBUTTONDOWN } else { msg };
     let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
     if msg == WM_COMMAND && lparam != 0 { return 0; }
-    if !state_ptr.is_null() && matches!(msg, WM_COMMAND | WM_LBUTTONDOWN | WM_RBUTTONDOWN |
-        WM_MOUSEWHEEL | WM_DROPFILES | WM_CLOSE | WM_SIZE | WM_DPICHANGED | WM_DISPLAYCHANGE)
+    // Clicks on the text being edited move the caret; anything else applies the edit first.
+    if !state_ptr.is_null() && msg == WM_LBUTTONDOWN
+        && (&mut *state_ptr).session_mouse_down(hwnd, (lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32, double_click) {
+        return 0;
+    }
+    if !state_ptr.is_null() && matches!(msg, WM_COMMAND | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_DROPFILES | WM_CLOSE)
         && !(&mut *state_ptr).finish_inline(hwnd,true) {
         if msg==WM_DROPFILES { DragFinish(wparam as HDROP); }
         return 0;
@@ -4299,6 +4307,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER => {
             if wparam == 1 && !state_ptr.is_null() {
                 let state = &mut *state_ptr;
+                state.session_blink(hwnd);
                 if state.show_sidebar && state.sidebar_tab == SidebarTab::Search && state.input_mode == InputMode::Search {
                     state.search_caret_visible = !state.search_caret_visible;
                     let rect = RECT { left: 0, top: state.top_bar_offset(), right: state.sidebar_offset(), bottom: state.top_bar_offset() + SIDEBAR_TAB_HEIGHT + 56 };
@@ -4326,6 +4335,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     if state.show_sidebar && (point.x - state.sidebar_offset()).abs() <= 5
                         && (state.top_bar_offset()..rc.bottom - state.bottom_bar_offset()).contains(&point.y) {
                         SetCursor(LoadCursorW(null_mut(), windows_sys::Win32::UI::WindowsAndMessaging::IDC_SIZEWE));
+                        return 1;
+                    }
+                    if let Some(cursor) = state.session_cursor(point.x, point.y) {
+                        SetCursor(LoadCursorW(null_mut(), cursor));
                         return 1;
                     }
                     if state.hovered_link.is_some() {
@@ -4696,6 +4709,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     InvalidateRect(hwnd,null(),0);
                     return 0;
                 }
+                if state.session_mouse_move(hwnd,cur_x,cur_y,false) { return 0; }
                 if state.drag_block(hwnd,cur_x,cur_y,false) { return 0; }
                 if state.resizing_sidebar {
                     let mut rect: RECT = zeroed(); GetClientRect(hwnd, &mut rect);
@@ -4799,6 +4813,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     InvalidateRect(hwnd,null(),0);
                     return 0;
                 }
+                if state.session_mouse_move(hwnd,x,y,true) { return 0; }
                 if state.drag_block(hwnd,x,y,true) { return 0; }
                 if state.resizing_sidebar {
                     state.resizing_sidebar = false;
@@ -4953,6 +4968,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_CHAR => {
             if !state_ptr.is_null() {
                 let state = &mut *state_ptr;
+                if state.session_char(hwnd, wparam as u32) { return 0; }
                 if matches!(state.input_mode,InputMode::EditFormField(_)) && !state.record_edit() { return 0; }
                 if state.ignore_next_char {
                     state.ignore_next_char = false;
@@ -5005,6 +5021,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_KEYDOWN => {
             if !state_ptr.is_null() {
                 let state = &mut *state_ptr;
+                if state.session_key(hwnd, wparam as u16) { return 0; }
                 if GetKeyState(VK_CONTROL as i32) < 0 {
                     if wparam == 0x5a || wparam == 0x59 {
                         let command = if wparam == 0x59 { IDM_EDIT_REDO } else { IDM_EDIT_UNDO };
@@ -5383,7 +5400,6 @@ fn main() {
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            if app_state.inline_key(hwnd,&msg) { continue; }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

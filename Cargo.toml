@@ -1,9 +1,11 @@
 [package]
 name = "dapdf"
-version = "0.1.24"
+version = "0.1.26"
 edition = "2021"
 
 [dependencies]
+encoding_rs = "0.8"
+lopdf = { version = "=0.34.0", default-features = false, features = ["nom_parser"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
