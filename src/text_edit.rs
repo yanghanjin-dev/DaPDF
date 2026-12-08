@@ -601,8 +601,15 @@ pub(super) unsafe fn check_roundtrip() {
     mouse(WM_LBUTTONDOWN,x+15,cy+12);
     mouse(WM_LBUTTONUP,x+15,cy+12);
     state.editor.session_mut().unwrap().select_all();
-    for c in "수정한 글X".encode_utf16() { send(WM_CHAR,c as usize); }
-    send(WM_KEYDOWN,VK_BACK as usize);
+    for c in "수정한 글".encode_utf16() { send(WM_CHAR,c as usize); }
+    // Latin letters, digits and space arrive as a key press then a character.
+    for c in "X a1".chars() {
+        send(WM_KEYDOWN,c.to_ascii_uppercase() as usize);
+        assert!(state.editor.editing(),"{c} ended the edit");
+        send(WM_CHAR,c as usize);
+    }
+    assert_eq!(state.editor.session_mut().unwrap().text(),"수정한 글X a1");
+    for _ in 0..4 { send(WM_KEYDOWN,VK_BACK as usize); }
     assert_eq!(state.editor.session_mut().unwrap().text(),"수정한 글");
     // Drag the move handle above the box, then apply text and move together.
     let (_,handle)=state.session_frame().unwrap();

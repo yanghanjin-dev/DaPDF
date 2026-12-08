@@ -6,7 +6,7 @@ use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Gdi::{Ellipse, SetROP2, NULL_PEN, R2_MASKPEN};
 use windows_sys::Win32::UI::Input::Ime::{ImmGetContext, ImmNotifyIME, ImmReleaseContext, ImmSetCandidateWindow,
     ImmGetCompositionStringW, CANDIDATEFORM, CPS_CANCEL, NI_COMPOSITIONSTR};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, SetFocus,
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, MapVirtualKeyW, ReleaseCapture, SetCapture, SetFocus,
     VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_PROCESSKEY,
     VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP, VK_CAPITAL, VK_HANGUL, VK_HANJA, VK_LWIN, VK_RWIN};
 use windows_sys::Win32::UI::WindowsAndMessaging::{IDC_IBEAM, IDC_SIZEALL};
@@ -539,7 +539,7 @@ impl AppState {
             s.blink = true;
         };
         match key {
-            VK_PROCESSKEY | VK_SHIFT | VK_CONTROL | VK_MENU | VK_CAPITAL | VK_HANGUL | VK_HANJA | VK_LWIN | VK_RWIN | VK_TAB => {}
+            VK_PROCESSKEY | VK_SHIFT | VK_CONTROL | VK_MENU | VK_CAPITAL | VK_HANGUL | VK_HANJA | VK_LWIN | VK_RWIN | VK_TAB | 0x90 | 0x91 => {}
             VK_ESCAPE => { self.finish_inline(hwnd,false); }
             VK_RETURN if ctrl || !s.multiline => { self.finish_inline(hwnd,true); }
             VK_RETURN => self.session_edit(hwnd,false,|s| s.insert("\n")),
@@ -595,6 +595,10 @@ impl AppState {
             0x53 if ctrl => {
                 if self.finish_inline(hwnd,true) { handle_menu_command(hwnd,IDM_FILE_SAVE,self); }
             }
+            // Letters, digits, space, punctuation and the numeric keypad arrive
+            // again as WM_CHAR; let them through instead of ending the edit.
+            _ if !ctrl && GetKeyState(VK_MENU as i32) >= 0
+                && (MapVirtualKeyW(key as u32,2) != 0 || (0x60..=0x6F).contains(&key)) => return true,
             _ => return !self.finish_inline(hwnd,true),
         }
         InvalidateRect(hwnd,null(),0);
